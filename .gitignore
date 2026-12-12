@@ -1,0 +1,7 @@
+node_modules/
+.pixi/
+.zig-cache/
+zig-out/
+target/
+*.rmeta
+.DS_Store

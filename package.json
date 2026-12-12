@@ -1,0 +1,12 @@
+{
+  "name": "rendering-invalid-states-irrepresentable",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "check:file": "tsc --ignoreConfig --noEmit --strict --target ESNext --module ESNext --moduleResolution bundler"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

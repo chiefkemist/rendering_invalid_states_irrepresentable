@@ -1,0 +1,3068 @@
+#+title: Rendering Invalid States Irrepresentable and Impossible to Compile
+#+subtitle: Turning the Compiler into a Deterministic Guardrail for Humans and AI Coding Agents
+#+author: ChiefKemist
+#+date: <2026-12-12 Sat>
+#+options: toc:2 num:nil
+#+property: header-args :mkdirp yes :cache no
+
+* Why We Are Here
+
+Too many production incidents happen not because our business logic is hard, but because our data models *permit states that should never exist in the first place*:
+- Passing an order ID where a user ID was expected.
+- A user marked ~authenticated~ without a session token.
+- An order that is simultaneously ~shipped~ and ~cancelled~.
+- A half-initialized service config that compiles cleanly and explodes on startup.
+
+In the age of agentic coding — where AI coding agents generate code at 10x speed — relying on human vigilance, PR reviews, and defensive ~if~ checks is no longer enough.
+
+*Our goal today:* progress step-by-step from everyday, fragile code to *strict types*, *typestate machines*, *typestate builders*, and finally *compile-time DSLs (~comptime~ & macros)* across *TypeScript*, *Mojo*, *Rust*, and *Zig* — turning the compiler into a deterministic guardrail.
+
+Each scenario follows the same three-part rhythm:
+1. *BAD:* Familiar code that compiles cleanly and lets the invalid state slip into runtime.
+2. *GOOD:* The refactored model where only valid states can be constructed and run.
+3. *IMPOSSIBLE TO COMPILE:* The exact invalid attempt — now rejected by the compiler before a single line executes.
+
+* Stage 1 — Everyday Bugs: From Loose Primitives & Flags to Honest Types
+
+** Stage 1A — Swapped Identifiers (Primitive Obsession)
+
+*The Scenario:*
+Imagine a backend service with a helper ~getUser(id)~. Both user IDs (~"user_321"~) and order IDs (~"ord_123"~) are represented as plain strings. During a late-night refactor — or a fast AI-generated PR — someone passes ~orderId~ into ~getUser()~. The build stays green, unit tests with mocked strings pass, and production silently returns ~404~s or looks up the wrong record.
+
+*The Goal:*
+Give ~UserId~ and ~OrderId~ distinct nominal types — and enforce their expected prefixes (~user_~ vs ~ord_~) — so mixing them up fails at compile time.
+
+*** TypeScript — Branded Types + Template Literal Prefixes
+
+**** BAD — Plain strings let orderId slip into getUser()
+
+#+begin_src typescript :tangle src/typescript/01_ids_bad.ts
+  // Stage 1A (BAD): Primitive obsession — UserId and OrderId are both `string`.
+  // Compiles cleanly, even when we pass an OrderId to getUser()!
+
+  function getUser(id: string) {
+    console.log(`[BAD] Fetching user by ID: ${id}`);
+    return { id, name: "Ada Lovelace" };
+  }
+
+  const userId = "user_321";
+  const orderId = "ord_123";
+
+  getUser(userId);
+  getUser(orderId); // BUG: compiles and runs with an OrderId!
+#+end_src
+
+**** GOOD — Branded UserId & OrderId with prefix-checked smart constructors
+
+#+begin_src typescript :tangle src/typescript/01_ids_good.ts
+  // Stage 1A (GOOD): Branded types + template-literal smart constructors.
+  // Nominal identity AND prefix format are enforced at compile time.
+
+  type Brand<T, Name extends string> = T & { readonly __brand: Name };
+
+  type UserId = Brand<`user_${string}`, "UserId">;
+  type OrderId = Brand<`ord_${string}`, "OrderId">;
+
+  const makeUserId = (id: `user_${string}`): UserId => id as UserId;
+  const makeOrderId = (id: `ord_${string}`): OrderId => id as OrderId;
+
+  type User = {
+    readonly id: UserId;
+    readonly name: string;
+  };
+
+  function getUser(id: UserId): User {
+    console.log(`[GOOD] Fetching user by UserId: ${id}`);
+    return { id, name: "Ada Lovelace" };
+  }
+
+  const userId = makeUserId("user_321");
+  const orderId = makeOrderId("ord_123");
+
+  const user = getUser(userId);
+  console.log("Loaded:", user, "| Separate order:", orderId);
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects OrderId -> UserId and wrong prefixes
+
+#+begin_src typescript :tangle src/typescript/01_ids_good_fail.ts
+  // Stage 1A (IMPOSSIBLE TO COMPILE): Compiler rejects ID mix-ups & bad prefixes.
+
+  type Brand<T, Name extends string> = T & { readonly __brand: Name };
+
+  type UserId = Brand<`user_${string}`, "UserId">;
+  type OrderId = Brand<`ord_${string}`, "OrderId">;
+
+  const makeUserId = (id: `user_${string}`): UserId => id as UserId;
+  const makeOrderId = (id: `ord_${string}`): OrderId => id as OrderId;
+
+  function getUser(id: UserId) {
+    return { id, name: "Ada Lovelace" };
+  }
+
+  const orderId = makeOrderId("ord_123");
+
+  // Compile Error 1: OrderId is not assignable to UserId
+  getUser(orderId);
+
+  // Compile Error 2: Wrong prefix cannot even construct a UserId
+  const forgedUser = makeUserId("ord_999");
+  console.log(forgedUser);
+#+end_src
+
+*** Mojo — Nominal Structs + ~comptime assert~ Prefixes
+
+**** BAD — Plain String accepts order_id silently
+
+#+begin_src mojo :tangle src/mojo/01_ids_bad.mojo
+  # Stage 1A (BAD): Primitive obsession — UserId and OrderId are both 'String'.
+  # Compiles cleanly even when we pass an OrderId to get_user()!
+
+
+  def get_user(id: String) -> String:
+      print("[BAD] Fetching user by ID:", id)
+      return "Ada Lovelace"
+
+
+  def main():
+      var user_id = String("user_321")
+      var order_id = String("ord_123")
+
+      _ = get_user(user_id)
+      _ = get_user(order_id)  # BUG: compiles and runs with an OrderId!
+#+end_src
+
+**** GOOD — Nominal UserId & OrderId with compile-time prefix assertions
+
+#+begin_src mojo :tangle src/mojo/01_ids_good.mojo
+  # Stage 1A (GOOD): Distinct nominal structs + comptime prefix validation.
+
+
+  @fieldwise_init
+  struct UserId(Copyable, Movable, Writable):
+      var value: String
+
+      @staticmethod
+      def literal[raw: StaticString]() -> Self:
+          comptime assert raw.startswith("user_"), "UserId must start with 'user_'"
+          return Self(String(raw))
+
+
+  @fieldwise_init
+  struct OrderId(Copyable, Movable, Writable):
+      var value: String
+
+      @staticmethod
+      def literal[raw: StaticString]() -> Self:
+          comptime assert raw.startswith("ord_"), "OrderId must start with 'ord_'"
+          return Self(String(raw))
+
+
+  def get_user(id: UserId) -> String:
+      print("[GOOD] Fetching user by UserId:", id.value)
+      return "Ada Lovelace"
+
+
+  def main():
+      var user_id = UserId.literal["user_321"]()
+      var order_id = OrderId.literal["ord_123"]()
+
+      var name = get_user(user_id)
+      print("Loaded:", name, "| Separate order:", order_id.value)
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects OrderId -> UserId and invalid prefixes
+
+#+begin_src mojo :tangle src/mojo/01_ids_good_fail.mojo
+  # Stage 1A (IMPOSSIBLE TO COMPILE): Compiler rejects ID mix-ups & bad prefixes.
+
+
+  @fieldwise_init
+  struct UserId(Copyable, Movable, Writable):
+      var value: String
+
+      @staticmethod
+      def literal[raw: StaticString]() -> Self:
+          comptime assert raw.startswith("user_"), "UserId must start with 'user_'"
+          return Self(String(raw))
+
+
+  @fieldwise_init
+  struct OrderId(Copyable, Movable, Writable):
+      var value: String
+
+      @staticmethod
+      def literal[raw: StaticString]() -> Self:
+          comptime assert raw.startswith("ord_"), "OrderId must start with 'ord_'"
+          return Self(String(raw))
+
+
+  def get_user(id: UserId) -> String:
+      return id.value
+
+
+  def main():
+      var order_id = OrderId.literal["ord_123"]()
+
+      # Compile Error 1: OrderId cannot be passed where UserId is expected
+      _ = get_user(order_id)
+
+      # Compile Error 2: Wrong prefix caught at compile time by 'comptime assert'
+      var forged = UserId.literal["ord_999"]()
+      print(forged.value)
+#+end_src
+
+*** Rust — Newtype Pattern
+
+**** BAD — Plain &str accepts order_id silently
+
+#+begin_src rust :tangle src/rust/01_ids_bad.rs
+  // Stage 1A (BAD): Primitive obsession — UserId and OrderId are both `&str`.
+  // Compiles cleanly even when we pass an OrderId to get_user()!
+
+  fn get_user(id: &str) -> String {
+      println!("[BAD] Fetching user by ID: {id}");
+      "Ada Lovelace".to_string()
+  }
+
+  fn main() {
+      let user_id = "user_321";
+      let order_id = "ord_123";
+
+      let _ = get_user(user_id);
+      let _ = get_user(order_id); // BUG: compiles and runs with an OrderId!
+  }
+#+end_src
+
+**** GOOD — Distinct UserId & OrderId newtype wrappers
+
+#+begin_src rust :tangle src/rust/01_ids_good.rs
+  // Stage 1A (GOOD): Nominal Newtype structs separate UserId and OrderId at compile time.
+
+  #[derive(Debug)]
+  struct UserId(String);
+
+  #[derive(Debug)]
+  struct OrderId(String);
+
+  impl UserId {
+      fn parse(raw: &str) -> Result<Self, &'static str> {
+          if raw.starts_with("user_") {
+              Ok(Self(raw.to_string()))
+          } else {
+              Err("UserId must start with 'user_'")
+          }
+      }
+  }
+
+  impl OrderId {
+      fn parse(raw: &str) -> Result<Self, &'static str> {
+          if raw.starts_with("ord_") {
+              Ok(Self(raw.to_string()))
+          } else {
+              Err("OrderId must start with 'ord_'")
+          }
+      }
+  }
+
+  fn get_user(id: &UserId) -> String {
+      println!("[GOOD] Fetching user by UserId: {}", id.0);
+      "Ada Lovelace".to_string()
+  }
+
+  fn main() {
+      let user_id = UserId::parse("user_321").expect("valid user id");
+      let order_id = OrderId::parse("ord_123").expect("valid order id");
+
+      let name = get_user(&user_id);
+      println!("Loaded: {name} | Separate order: {}", order_id.0);
+  }
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects &OrderId where &UserId is expected
+
+#+begin_src rust :tangle src/rust/01_ids_good_fail.rs
+  // Stage 1A (IMPOSSIBLE TO COMPILE): Passing OrderId to get_user(&UserId) fails!
+
+  struct UserId(String);
+  struct OrderId(String);
+
+  fn get_user(id: &UserId) -> &str {
+      &id.0
+  }
+
+  fn main() {
+      let order_id = OrderId("ord_123".to_string());
+
+      // Compile Error E0308: expected `&UserId`, found `&OrderId`
+      println!("{}", get_user(&order_id));
+  }
+#+end_src
+
+*** Zig — Nominal Structs + ~comptime~ Prefix Validation
+
+**** BAD — Plain []const u8 accepts order_id silently
+
+#+begin_src zig :tangle src/zig/01_ids_bad.zig
+  // Stage 1A (BAD): Primitive obsession — UserId and OrderId are both `[]const u8`.
+  // Compiles cleanly even when we pass an OrderId to getUser()!
+
+  const std = @import("std");
+
+  fn getUser(id: []const u8) []const u8 {
+      std.debug.print("[BAD] Fetching user by ID: {s}\n", .{id});
+      return "Ada Lovelace";
+  }
+
+  pub fn main() void {
+      const user_id: []const u8 = "user_321";
+      const order_id: []const u8 = "ord_123";
+
+      _ = getUser(user_id);
+      _ = getUser(order_id); // BUG: compiles and runs with an OrderId!
+  }
+#+end_src
+
+**** GOOD — Distinct UserId & OrderId structs with comptime prefix checks
+
+#+begin_src zig :tangle src/zig/01_ids_good.zig
+  // Stage 1A (GOOD): Nominal structs + comptime prefix validation.
+
+  const std = @import("std");
+
+  const UserId = struct {
+      raw: []const u8,
+
+      pub fn literal(comptime raw: []const u8) UserId {
+          comptime {
+              if (!std.mem.startsWith(u8, raw, "user_")) {
+                  @compileError("UserId must start with 'user_'");
+              }
+          }
+          return .{ .raw = raw };
+      }
+  };
+
+  const OrderId = struct {
+      raw: []const u8,
+
+      pub fn literal(comptime raw: []const u8) OrderId {
+          comptime {
+              if (!std.mem.startsWith(u8, raw, "ord_")) {
+                  @compileError("OrderId must start with 'ord_'");
+              }
+          }
+          return .{ .raw = raw };
+      }
+  };
+
+  fn getUser(id: UserId) []const u8 {
+      std.debug.print("[GOOD] Fetching user by UserId: {s}\n", .{id.raw});
+      return "Ada Lovelace";
+  }
+
+  pub fn main() void {
+      const user_id = UserId.literal("user_321");
+      const order_id = OrderId.literal("ord_123");
+
+      const name = getUser(user_id);
+      std.debug.print("Loaded: {s} | Separate order: {s}\n", .{ name, order_id.raw });
+  }
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects OrderId -> UserId and invalid prefixes
+
+#+begin_src zig :tangle src/zig/01_ids_good_fail.zig
+  // Stage 1A (IMPOSSIBLE TO COMPILE): Compiler rejects ID mix-ups & bad prefixes.
+
+  const std = @import("std");
+
+  const UserId = struct {
+      raw: []const u8,
+
+      pub fn literal(comptime raw: []const u8) UserId {
+          comptime {
+              if (!std.mem.startsWith(u8, raw, "user_")) {
+                  @compileError("UserId must start with 'user_'");
+              }
+          }
+          return .{ .raw = raw };
+      }
+  };
+
+  const OrderId = struct {
+      raw: []const u8,
+
+      pub fn literal(comptime raw: []const u8) OrderId {
+          comptime {
+              if (!std.mem.startsWith(u8, raw, "ord_")) {
+                  @compileError("OrderId must start with 'ord_'");
+              }
+          }
+          return .{ .raw = raw };
+      }
+  };
+
+  fn getUser(id: UserId) []const u8 {
+      return id.raw;
+  }
+
+  pub fn main() void {
+      const order_id = OrderId.literal("ord_123");
+
+      // Compile Error 1: expected type 'UserId', found 'OrderId'
+      _ = getUser(order_id);
+
+      // Compile Error 2: @compileError("UserId must start with 'user_'")
+      _ = UserId.literal("ord_999");
+  }
+#+end_src
+
+
+** Stage 1B — Authenticated Without a Session Token
+
+*The Scenario:*
+Your authentication layer models a session with a boolean flag (~isAuthenticated~) alongside optional ~userId~ and ~sessionToken~ fields. Somewhere in a token-refresh flow or edge-case login branch, ~isAuthenticated~ gets set to ~true~ while ~sessionToken~ is still missing or cleared. Downstream code checks ~if (session.isAuthenticated)~ and happily sends ~Authorization: Bearer undefined~ (or crashes at runtime).
+
+*The Goal:*
+Replace loose booleans and nullable fields with a *tagged / discriminated union*: a session is either ~Anonymous~ (carrying nothing) or ~Authenticated~ (requiring both ~userId~ and ~sessionToken~). The invalid combination can no longer be represented.
+
+*** TypeScript — Discriminated Union + Exhaustive ~never~
+
+**** BAD — isAuthenticated: true with no sessionToken compiles
+
+#+begin_src typescript :tangle src/typescript/02_auth_bad.ts
+  // Stage 1B (BAD): Loose boolean + optional fields allow an impossible state:
+  // a user marked `authenticated` with NO session token!
+
+  type Session = {
+    isAuthenticated: boolean;
+    userId?: string;
+    sessionToken?: string;
+  };
+
+  function callProtectedApi(session: Session) {
+    if (!session.isAuthenticated) {
+      console.log("[BAD] Rejected anonymous user");
+      return;
+    }
+    // Compiles cleanly even though sessionToken is undefined!
+    console.log(
+      `[BAD] Authorized ${session.userId} with header: Bearer ${session.sessionToken}`
+    );
+  }
+
+  // Impossible state compiles with zero errors:
+  const brokenSession: Session = { isAuthenticated: true };
+  callProtectedApi(brokenSession);
+#+end_src
+
+**** GOOD — Discriminated union guarantees credentials exist when authenticated
+
+#+begin_src typescript :tangle src/typescript/02_auth_good.ts
+  // Stage 1B (GOOD): Discriminated union makes "authenticated without token"
+  // structurally impossible to represent.
+
+  type Session =
+    | { readonly kind: "anonymous" }
+    | {
+        readonly kind: "authenticated";
+        readonly userId: string;
+        readonly sessionToken: string;
+      };
+
+  function assertNever(value: never): never {
+    throw new Error(`Unhandled session variant: ${JSON.stringify(value)}`);
+  }
+
+  function callProtectedApi(session: Session): void {
+    switch (session.kind) {
+      case "anonymous":
+        console.log("[GOOD] Rejected anonymous user");
+        return;
+      case "authenticated":
+        // TypeScript guarantees userId and sessionToken exist here
+        console.log(
+          `[GOOD] Authorized ${session.userId} with Bearer ${session.sessionToken}`
+        );
+        return;
+      default:
+        assertNever(session);
+    }
+  }
+
+  callProtectedApi({ kind: "anonymous" });
+  callProtectedApi({
+    kind: "authenticated",
+    userId: "user_321",
+    sessionToken: "tok_9f8a7c",
+  });
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Missing sessionToken or unnarrowed access rejected at compile time
+
+#+begin_src typescript :tangle src/typescript/02_auth_good_fail.ts
+  // Stage 1B (IMPOSSIBLE TO COMPILE): Cannot represent authenticated without token.
+
+  type Session =
+    | { readonly kind: "anonymous" }
+    | {
+        readonly kind: "authenticated";
+        readonly userId: string;
+        readonly sessionToken: string;
+      };
+
+  // Compile Error 1: Property 'sessionToken' is missing
+  const brokenSession: Session = {
+    kind: "authenticated",
+    userId: "user_321",
+  };
+
+  // Compile Error 2: Cannot read sessionToken without narrowing `kind`
+  function leakToken(session: Session): string {
+    return session.sessionToken;
+  }
+
+  console.log(brokenSession, leakToken({ kind: "anonymous" }));
+#+end_src
+
+*** Mojo — ~Variant[Anonymous, Authenticated]~
+
+**** BAD — Bool flag + Optional fields allow authenticated with None token
+
+#+begin_src mojo :tangle src/mojo/02_auth_bad.mojo
+  # Stage 1B (BAD): Loose boolean + Optional fields allow an impossible state:
+  # a user marked 'authenticated' with NO session token!
+
+
+  @fieldwise_init
+  struct Session(Copyable, Movable):
+      var is_authenticated: Bool
+      var user_id: Optional[String]
+      var session_token: Optional[String]
+
+
+  def call_protected_api(session: Session):
+      if not session.is_authenticated:
+          print("[BAD] Rejected anonymous user")
+          return
+
+      var uid = session.user_id.or_else("MISSING_USER")
+      var tok = session.session_token.or_else("MISSING_TOKEN")
+      print("[BAD] Authorized", uid, "with header: Bearer", tok)
+
+
+  def main():
+      # Impossible state compiles with zero errors:
+      var broken = Session(True, None, None)
+      call_protected_api(broken)
+#+end_src
+
+**** GOOD — Tagged Variant binds user_id and session_token to Authenticated
+
+#+begin_src mojo :tangle src/mojo/02_auth_good.mojo
+  # Stage 1B (GOOD): Tagged sum type ('Variant') makes "authenticated without token"
+  # impossible to represent.
+
+  from std.utils import Variant
+
+
+  @fieldwise_init
+  struct Anonymous(Copyable, Movable, Writable):
+      pass
+
+
+  @fieldwise_init
+  struct Authenticated(Copyable, Movable, Writable):
+      var user_id: String
+      var session_token: String
+
+
+  comptime Session = Variant[Anonymous, Authenticated]
+
+
+  def call_protected_api(session: Session):
+      if session.isa[Anonymous]():
+          print("[GOOD] Rejected anonymous user")
+          return
+
+      ref authed = session[Authenticated]
+      print("[GOOD] Authorized", authed.user_id, "with Bearer", authed.session_token)
+
+
+  def main():
+      var anon = Session(Anonymous())
+      var authed = Session(Authenticated("user_321", "tok_9f8a7c"))
+
+      call_protected_api(anon)
+      call_protected_api(authed)
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Cannot construct Authenticated without session_token
+
+#+begin_src mojo :tangle src/mojo/02_auth_good_fail.mojo
+  # Stage 1B (IMPOSSIBLE TO COMPILE): Cannot construct Authenticated without a token.
+
+  from std.utils import Variant
+
+
+  @fieldwise_init
+  struct Anonymous(Copyable, Movable, Writable):
+      pass
+
+
+  @fieldwise_init
+  struct Authenticated(Copyable, Movable, Writable):
+      var user_id: String
+      var session_token: String
+
+
+  comptime Session = Variant[Anonymous, Authenticated]
+
+
+  def main():
+      # Compile Error: missing required argument 'session_token'
+      var broken = Session(Authenticated("user_321"))
+      print(broken[Authenticated].user_id)
+#+end_src
+
+*** Rust — Algebraic Data Type (~enum Session~)
+
+**** BAD — Bool flag + Option fields allow authenticated with None token
+
+#+begin_src rust :tangle src/rust/02_auth_bad.rs
+  // Stage 1B (BAD): Loose boolean + Option fields allow an impossible state:
+  // a user marked `authenticated` with NO session token!
+
+  struct Session {
+      is_authenticated: bool,
+      user_id: Option<String>,
+      session_token: Option<String>,
+  }
+
+  fn call_protected_api(session: &Session) {
+      if !session.is_authenticated {
+          println!("[BAD] Rejected anonymous user");
+          return;
+      }
+      let uid = session.user_id.as_deref().unwrap_or("MISSING_USER");
+      let tok = session.session_token.as_deref().unwrap_or("MISSING_TOKEN");
+      println!("[BAD] Authorized {uid} with header: Bearer {tok}");
+  }
+
+  fn main() {
+      // Impossible state compiles with zero warnings:
+      let broken = Session {
+          is_authenticated: true,
+          user_id: None,
+          session_token: None,
+      };
+      call_protected_api(&broken);
+  }
+#+end_src
+
+**** GOOD — Enum payload couples user_id and session_token to Authenticated
+
+#+begin_src rust :tangle src/rust/02_auth_good.rs
+  // Stage 1B (GOOD): Rust enum (sum type) makes "authenticated without token"
+  // structurally impossible to represent.
+
+  enum Session {
+      Anonymous,
+      Authenticated {
+          user_id: String,
+          session_token: String,
+      },
+  }
+
+  fn call_protected_api(session: &Session) {
+      match session {
+          Session::Anonymous => println!("[GOOD] Rejected anonymous user"),
+          Session::Authenticated {
+              user_id,
+              session_token,
+          } => println!("[GOOD] Authorized {user_id} with Bearer {session_token}"),
+      }
+  }
+
+  fn main() {
+      call_protected_api(&Session::Anonymous);
+      call_protected_api(&Session::Authenticated {
+          user_id: "user_321".to_string(),
+          session_token: "tok_9f8a7c".to_string(),
+      });
+  }
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Missing session_token fails to compile (E0063)
+
+#+begin_src rust :tangle src/rust/02_auth_good_fail.rs
+  // Stage 1B (IMPOSSIBLE TO COMPILE): Authenticated variant requires session_token.
+
+  enum Session {
+      Anonymous,
+      Authenticated {
+          user_id: String,
+          session_token: String,
+      },
+  }
+
+  fn main() {
+      // Compile Error E0063: missing field `session_token`
+      let broken = Session::Authenticated {
+          user_id: "user_321".to_string(),
+      };
+      let _ = broken;
+  }
+#+end_src
+
+*** Zig — Tagged Union (~union(enum)~)
+
+**** BAD — Bool flag + optional slices allow authenticated with null token
+
+#+begin_src zig :tangle src/zig/02_auth_bad.zig
+  // Stage 1B (BAD): Loose boolean + optional fields allow an impossible state:
+  // a user marked `authenticated` with NO session token!
+
+  const std = @import("std");
+
+  const Session = struct {
+      is_authenticated: bool,
+      user_id: ?[]const u8 = null,
+      session_token: ?[]const u8 = null,
+  };
+
+  fn callProtectedApi(session: Session) void {
+      if (!session.is_authenticated) {
+          std.debug.print("[BAD] Rejected anonymous user\n", .{});
+          return;
+      }
+      const uid = session.user_id orelse "MISSING_USER";
+      const tok = session.session_token orelse "MISSING_TOKEN";
+      std.debug.print("[BAD] Authorized {s} with header: Bearer {s}\n", .{ uid, tok });
+  }
+
+  pub fn main() void {
+      // Impossible state compiles with zero errors:
+      const broken = Session{ .is_authenticated = true };
+      callProtectedApi(broken);
+  }
+#+end_src
+
+**** GOOD — Tagged union guarantees authenticated payload has both fields
+
+#+begin_src zig :tangle src/zig/02_auth_good.zig
+  // Stage 1B (GOOD): Zig tagged union makes "authenticated without token"
+  // structurally impossible to represent.
+
+  const std = @import("std");
+
+  const Session = union(enum) {
+      anonymous,
+      authenticated: struct {
+          user_id: []const u8,
+          session_token: []const u8,
+      },
+  };
+
+  fn callProtectedApi(session: Session) void {
+      switch (session) {
+          .anonymous => std.debug.print("[GOOD] Rejected anonymous user\n", .{}),
+          .authenticated => |a| std.debug.print(
+              "[GOOD] Authorized {s} with Bearer {s}\n",
+              .{ a.user_id, a.session_token },
+          ),
+      }
+  }
+
+  pub fn main() void {
+      callProtectedApi(.anonymous);
+      callProtectedApi(.{
+          .authenticated = .{
+              .user_id = "user_321",
+              .session_token = "tok_9f8a7c",
+          },
+      });
+  }
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Missing session_token fails to compile
+
+#+begin_src zig :tangle src/zig/02_auth_good_fail.zig
+  // Stage 1B (IMPOSSIBLE TO COMPILE): Authenticated payload requires session_token.
+
+  const Session = union(enum) {
+      anonymous,
+      authenticated: struct {
+          user_id: []const u8,
+          session_token: []const u8,
+      },
+  };
+
+  pub fn main() void {
+      // Compile Error: missing struct field: session_token
+      const broken: Session = .{
+          .authenticated = .{
+              .user_id = "user_321",
+          },
+      };
+      _ = broken;
+  }
+#+end_src
+
+
+* Stage 2 — State Design Pattern -> Typestate & Typestate Builder
+
+Even when individual fields are valid, *workflows and initialization sequences* have strict ordering rules. Traditional object-oriented state objects and builders check those rules at runtime — meaning bugs only surface when a specific execution path is hit in production.
+
+By encoding *states directly into the type system*, illegal transitions and incomplete objects stop compiling altogether.
+
+** Stage 2A — The Impossible Order (Both "Shipped" and "Cancelled")
+
+*The Scenario:*
+An e-commerce order follows a strict real-world lifecycle: ~Draft -> Paid -> Shipped~ (or ~Cancelled~ from ~Draft~ or ~Paid~ before it leaves the warehouse). When modeled with mutable flags (~isPaid~, ~isShipped~, ~isCancelled~) or runtime status checks, one missed guard allows an unpaid draft to be shipped, or allows a customer to cancel an order that is already on the delivery truck. You end up with an order in the database that is simultaneously *shipped* and *cancelled*.
+
+*The Goal:*
+Encode each lifecycle stage as a distinct type (~DraftOrder~, ~PaidOrder~, ~ShippedOrder~, ~CancelledOrder~). Each transition method only exists on the states where it is legal and returns the next state type. Once an order is ~ShippedOrder~, ~.cancel()~ does not even exist — and in ownership-based languages (Mojo and Rust), transitioning *consumes* the previous state so even a stale reference to ~PaidOrder~ cannot be reused.
+
+*** TypeScript — State Classes
+
+*Trade-off to notice:* TypeScript stops ~shipped.cancel()~ and ~draft.ship()~ at compile time, but because references can be aliased, it cannot stop someone from keeping an old ~paid~ reference and calling both ~paid.ship()~ and ~paid.cancel()~. Watch how Mojo and Rust close that gap next.
+
+**** BAD — Mutable flags allow unpaid shipping AND shipped + cancelled
+
+#+begin_src typescript :tangle src/typescript/03_order_state_bad.ts
+  // Stage 2A (BAD): Mutable OOP state / flag-bag Order.
+  // Nothing stops an order from being shipped BEFORE payment,
+  // or being BOTH "shipped" AND "cancelled" at the same time!
+
+  class Order {
+    status: "draft" | "paid" | "shipped" | "cancelled" = "draft";
+    isPaid = false;
+    isShipped = false;
+    isCancelled = false;
+    trackingCode?: string;
+    cancelReason?: string;
+
+    constructor(public readonly id: string) {}
+
+    pay() {
+      this.isPaid = true;
+      this.status = "paid";
+    }
+
+    ship(tracking: string) {
+      // Forgot to guard against draft or cancelled!
+      this.isShipped = true;
+      this.trackingCode = tracking;
+      this.status = "shipped";
+    }
+
+    cancel(reason: string) {
+      // Forgot to guard against already shipped!
+      this.isCancelled = true;
+      this.cancelReason = reason;
+      this.status = "cancelled";
+    }
+  }
+
+  const order = new Order("ord_123");
+  order.ship("TRK-777"); // Shipped an unpaid draft!
+  order.cancel("Customer changed mind"); // Cancelled an already-shipped order!
+
+  console.log("[BAD] Order state:", {
+    id: order.id,
+    isPaid: order.isPaid,
+    isShipped: order.isShipped,
+    isCancelled: order.isCancelled,
+    trackingCode: order.trackingCode,
+    cancelReason: order.cancelReason,
+  });
+#+end_src
+
+**** GOOD — Distinct state types expose only legal transitions
+
+#+begin_src typescript :tangle src/typescript/03_order_state_good.ts
+  // Stage 2A (GOOD): Encoding States as Types (Typestate Pattern).
+  // Valid transitions: Draft -> Paid -> Shipped | Cancelled, and Draft -> Cancelled.
+  // ShippedOrder has NO .cancel(); CancelledOrder has NO .ship()!
+
+  class DraftOrder {
+    constructor(public readonly id: string) {}
+
+    pay(amountCents: number): PaidOrder {
+      return new PaidOrder(this.id, amountCents);
+    }
+
+    cancel(reason: string): CancelledOrder {
+      return new CancelledOrder(this.id, reason);
+    }
+  }
+
+  class PaidOrder {
+    constructor(
+      public readonly id: string,
+      public readonly amountCents: number
+    ) {}
+
+    ship(trackingCode: string): ShippedOrder {
+      return new ShippedOrder(this.id, this.amountCents, trackingCode);
+    }
+
+    cancel(reason: string): CancelledOrder {
+      return new CancelledOrder(this.id, reason);
+    }
+  }
+
+  class ShippedOrder {
+    constructor(
+      public readonly id: string,
+      public readonly amountCents: number,
+      public readonly trackingCode: string
+    ) {}
+  }
+
+  class CancelledOrder {
+    constructor(
+      public readonly id: string,
+      public readonly reason: string
+    ) {}
+  }
+
+  const shipped = new DraftOrder("ord_123").pay(4900).ship("TRK-777");
+  const cancelled = new DraftOrder("ord_456").pay(1900).cancel("Out of stock");
+
+  console.log("[GOOD] Shipped:", shipped);
+  console.log("[GOOD] Cancelled:", cancelled);
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects draft.ship(), shipped.cancel(), and cancelled.ship()
+
+#+begin_src typescript :tangle src/typescript/03_order_state_good_fail.ts
+  // Stage 2A (IMPOSSIBLE TO COMPILE): Illegal transitions don't even exist on the type.
+
+  class DraftOrder {
+    constructor(public readonly id: string) {}
+    pay(amountCents: number): PaidOrder {
+      return new PaidOrder(this.id, amountCents);
+    }
+    cancel(reason: string): CancelledOrder {
+      return new CancelledOrder(this.id, reason);
+    }
+  }
+
+  class PaidOrder {
+    constructor(
+      public readonly id: string,
+      public readonly amountCents: number
+    ) {}
+    ship(trackingCode: string): ShippedOrder {
+      return new ShippedOrder(this.id, this.amountCents, trackingCode);
+    }
+    cancel(reason: string): CancelledOrder {
+      return new CancelledOrder(this.id, reason);
+    }
+  }
+
+  class ShippedOrder {
+    constructor(
+      public readonly id: string,
+      public readonly amountCents: number,
+      public readonly trackingCode: string
+    ) {}
+  }
+
+  class CancelledOrder {
+    constructor(
+      public readonly id: string,
+      public readonly reason: string
+    ) {}
+  }
+
+  const draft = new DraftOrder("ord_123");
+
+  // Compile Error 1: Cannot ship an unpaid draft
+  draft.ship("TRK-777");
+
+  // Compile Error 2: Cannot cancel an already-shipped order
+  const shipped = draft.pay(4900).ship("TRK-777");
+  shipped.cancel("Too late!");
+
+  // Compile Error 3: Cannot ship a cancelled order
+  const cancelled = new DraftOrder("ord_456").cancel("Duplicate");
+  cancelled.ship("TRK-888");
+#+end_src
+
+*** Mojo — Move-Only Ownership (~deinit self~ & ~^~)
+
+*Closing the aliasing gap:* Making order states move-only (~Movable~, not ~Copyable~) with ~deinit self~ means transitioning consumes the old state. You cannot call ~.cancel()~ on ~ShippedOrder~, /and/ you cannot reuse the consumed ~paid~ variable.
+
+**** BAD — Mutable flag struct allows shipped AND cancelled simultaneously
+
+#+begin_src mojo :tangle src/mojo/03_order_state_bad.mojo
+  # Stage 2A (BAD): Mutable flag-bag Order.
+  # Nothing stops shipping an unpaid order OR being BOTH shipped AND cancelled!
+
+
+  struct Order(Copyable, Movable):
+      var id: String
+      var is_paid: Bool
+      var is_shipped: Bool
+      var is_cancelled: Bool
+      var tracking_code: Optional[String]
+      var cancel_reason: Optional[String]
+
+      def __init__(out self, id: String):
+          self.id = id
+          self.is_paid = False
+          self.is_shipped = False
+          self.is_cancelled = False
+          self.tracking_code = None
+          self.cancel_reason = None
+
+      def ship(mut self, tracking: String):
+          self.is_shipped = True
+          self.tracking_code = tracking
+
+      def cancel(mut self, reason: String):
+          self.is_cancelled = True
+          self.cancel_reason = reason
+
+
+  def main():
+      var order = Order("ord_123")
+      order.ship("TRK-777")  # Shipped unpaid draft!
+      order.cancel("Customer changed mind")  # Cancelled already-shipped order!
+
+      print(
+          "[BAD] Order",
+          order.id,
+          "| is_paid:",
+          order.is_paid,
+          "| is_shipped:",
+          order.is_shipped,
+          "| is_cancelled:",
+          order.is_cancelled,
+      )
+#+end_src
+
+**** GOOD — Move-only state structs consume self on every transition
+
+#+begin_src mojo :tangle src/mojo/03_order_state_good.mojo
+  # Stage 2A (GOOD): Move-only Typestate Order lifecycle.
+  # Transitions consume 'self' ('deinit self'), so stale states CANNOT be reused,
+  # and ShippedOrder literally has no '.cancel()' method!
+
+
+  @fieldwise_init
+  struct DraftOrder(Movable, Writable):
+      var id: String
+
+      def pay(deinit self, amount_cents: Int) -> PaidOrder:
+          return PaidOrder(self.id^, amount_cents)
+
+      def cancel(deinit self, reason: String) -> CancelledOrder:
+          return CancelledOrder(self.id^, reason)
+
+
+  @fieldwise_init
+  struct PaidOrder(Movable, Writable):
+      var id: String
+      var amount_cents: Int
+
+      def ship(deinit self, tracking_code: String) -> ShippedOrder:
+          return ShippedOrder(self.id^, self.amount_cents, tracking_code)
+
+      def cancel(deinit self, reason: String) -> CancelledOrder:
+          return CancelledOrder(self.id^, reason)
+
+
+  @fieldwise_init
+  struct ShippedOrder(Movable, Writable):
+      var id: String
+      var amount_cents: Int
+      var tracking_code: String
+
+
+  @fieldwise_init
+  struct CancelledOrder(Movable, Writable):
+      var id: String
+      var reason: String
+
+
+  def main():
+      var shipped = DraftOrder("ord_123").pay(4900).ship("TRK-777")
+      var cancelled = DraftOrder("ord_456").pay(1900).cancel("Out of stock")
+
+      print("[GOOD] Shipped:", shipped.id, shipped.amount_cents, shipped.tracking_code)
+      print("[GOOD] Cancelled:", cancelled.id, cancelled.reason)
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects shipped.cancel() and stale reuse of paid
+
+#+begin_src mojo :tangle src/mojo/03_order_state_good_fail.mojo
+  # Stage 2A (IMPOSSIBLE TO COMPILE): Illegal transitions AND stale-state reuse fail!
+
+
+  @fieldwise_init
+  struct DraftOrder(Movable, Writable):
+      var id: String
+
+      def pay(deinit self, amount_cents: Int) -> PaidOrder:
+          return PaidOrder(self.id^, amount_cents)
+
+      def cancel(deinit self, reason: String) -> CancelledOrder:
+          return CancelledOrder(self.id^, reason)
+
+
+  @fieldwise_init
+  struct PaidOrder(Movable, Writable):
+      var id: String
+      var amount_cents: Int
+
+      def ship(deinit self, tracking_code: String) -> ShippedOrder:
+          return ShippedOrder(self.id^, self.amount_cents, tracking_code)
+
+      def cancel(deinit self, reason: String) -> CancelledOrder:
+          return CancelledOrder(self.id^, reason)
+
+
+  @fieldwise_init
+  struct ShippedOrder(Movable, Writable):
+      var id: String
+      var amount_cents: Int
+      var tracking_code: String
+
+
+  @fieldwise_init
+  struct CancelledOrder(Movable, Writable):
+      var id: String
+      var reason: String
+
+
+  def main():
+      var paid = DraftOrder("ord_123").pay(4900)
+      var shipped = paid^.ship("TRK-777")
+
+      # Compile Error 1: ShippedOrder has no '.cancel()' method
+      _ = shipped^.cancel("Too late!")
+
+      # Compile Error 2: Even reusing 'paid' is illegal — ownership moved on '.ship()'!
+      _ = paid^.cancel("Sneaky second transition!")
+#+end_src
+
+*** Rust — Encoding States as Types with Move Semantics
+
+*Closing the aliasing gap:* Consuming ~self~ by value gives two compile-time guarantees at once: ~E0599~ (no ~.cancel()~ on ~ShippedOrder~) and ~E0382~ (use of moved value ~paid~).
+
+**** BAD — Mutable flag struct allows shipped AND cancelled simultaneously
+
+#+begin_src rust :tangle src/rust/03_order_state_bad.rs
+  // Stage 2A (BAD): Mutable flag-bag Order.
+  // Compiles cleanly even when an order is shipped unpaid AND also cancelled!
+
+  struct Order {
+      id: String,
+      is_paid: bool,
+      is_shipped: bool,
+      is_cancelled: bool,
+      tracking_code: Option<String>,
+      cancel_reason: Option<String>,
+  }
+
+  impl Order {
+      fn new(id: &str) -> Self {
+          Self {
+              id: id.to_string(),
+              is_paid: false,
+              is_shipped: false,
+              is_cancelled: false,
+              tracking_code: None,
+              cancel_reason: None,
+          }
+      }
+
+      fn ship(&mut self, tracking: &str) {
+          self.is_shipped = true;
+          self.tracking_code = Some(tracking.to_string());
+      }
+
+      fn cancel(&mut self, reason: &str) {
+          self.is_cancelled = true;
+          self.cancel_reason = Some(reason.to_string());
+      }
+  }
+
+  fn main() {
+      let mut order = Order::new("ord_123");
+      order.ship("TRK-777");
+      order.cancel("Customer changed mind");
+
+      println!(
+          "[BAD] Order {} | is_paid={} | is_shipped={} ({:?}) | is_cancelled={} ({:?})",
+          order.id,
+          order.is_paid,
+          order.is_shipped,
+          order.tracking_code,
+          order.is_cancelled,
+          order.cancel_reason
+      );
+  }
+#+end_src
+
+**** GOOD — Consuming state transitions enforce valid lifecycle paths
+
+#+begin_src rust :tangle src/rust/03_order_state_good.rs
+  #![allow(dead_code)]
+  // Stage 2A (GOOD): Encoding States as Types (Typestate Pattern).
+  // Consuming `self` moves ownership: once transitioned, the old state is gone!
+
+  #[derive(Debug)]
+  struct DraftOrder {
+      id: String,
+  }
+
+  #[derive(Debug)]
+  struct PaidOrder {
+      id: String,
+      amount_cents: u64,
+  }
+
+  #[derive(Debug)]
+  struct ShippedOrder {
+      id: String,
+      amount_cents: u64,
+      tracking_code: String,
+  }
+
+  #[derive(Debug)]
+  struct CancelledOrder {
+      id: String,
+      reason: String,
+  }
+
+  impl DraftOrder {
+      fn new(id: &str) -> Self {
+          Self { id: id.to_string() }
+      }
+
+      fn pay(self, amount_cents: u64) -> PaidOrder {
+          PaidOrder {
+              id: self.id,
+              amount_cents,
+          }
+      }
+
+      fn cancel(self, reason: &str) -> CancelledOrder {
+          CancelledOrder {
+              id: self.id,
+              reason: reason.to_string(),
+          }
+      }
+  }
+
+  impl PaidOrder {
+      fn ship(self, tracking_code: &str) -> ShippedOrder {
+          ShippedOrder {
+              id: self.id,
+              amount_cents: self.amount_cents,
+              tracking_code: tracking_code.to_string(),
+          }
+      }
+
+      fn cancel(self, reason: &str) -> CancelledOrder {
+          CancelledOrder {
+              id: self.id,
+              reason: reason.to_string(),
+          }
+      }
+  }
+
+  fn main() {
+      let shipped = DraftOrder::new("ord_123").pay(4900).ship("TRK-777");
+      let cancelled = DraftOrder::new("ord_456").pay(1900).cancel("Out of stock");
+
+      println!("[GOOD] Shipped: {:?}", shipped);
+      println!("[GOOD] Cancelled: {:?}", cancelled);
+  }
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects shipped.cancel() (E0599) and moved paid reuse (E0382)
+
+#+begin_src rust :tangle src/rust/03_order_state_good_fail.rs
+  // Stage 2A (IMPOSSIBLE TO COMPILE): Illegal transitions AND stale-state reuse fail!
+
+  struct DraftOrder {
+      id: String,
+  }
+  struct PaidOrder {
+      id: String,
+      amount_cents: u64,
+  }
+  struct ShippedOrder {
+      id: String,
+      amount_cents: u64,
+      tracking_code: String,
+  }
+  struct CancelledOrder {
+      id: String,
+      reason: String,
+  }
+
+  impl DraftOrder {
+      fn new(id: &str) -> Self {
+          Self { id: id.to_string() }
+      }
+      fn pay(self, amount_cents: u64) -> PaidOrder {
+          PaidOrder { id: self.id, amount_cents }
+      }
+  }
+
+  impl PaidOrder {
+      fn ship(self, tracking_code: &str) -> ShippedOrder {
+          ShippedOrder {
+              id: self.id,
+              amount_cents: self.amount_cents,
+              tracking_code: tracking_code.to_string(),
+          }
+      }
+      fn cancel(self, reason: &str) -> CancelledOrder {
+          CancelledOrder { id: self.id, reason: reason.to_string() }
+      }
+  }
+
+  fn main() {
+      let paid = DraftOrder::new("ord_123").pay(4900);
+      let shipped = paid.ship("TRK-777");
+
+      // Compile Error E0599: no method named `cancel` found for struct `ShippedOrder`
+      let _ = shipped.cancel("Too late!");
+
+      // Compile Error E0382: use of moved value `paid`
+      let _ = paid.cancel("Sneaky second transition!");
+  }
+#+end_src
+
+*** Zig — Distinct State Structs
+
+**** BAD — Mutable flag struct allows shipped AND cancelled simultaneously
+
+#+begin_src zig :tangle src/zig/03_order_state_bad.zig
+  // Stage 2A (BAD): Mutable flag-bag Order.
+  // Compiles cleanly even when an order is shipped unpaid AND also cancelled!
+
+  const std = @import("std");
+
+  const Order = struct {
+      id: []const u8,
+      is_paid: bool = false,
+      is_shipped: bool = false,
+      is_cancelled: bool = false,
+      tracking_code: ?[]const u8 = null,
+      cancel_reason: ?[]const u8 = null,
+
+      pub fn ship(self: *Order, tracking: []const u8) void {
+          self.is_shipped = true;
+          self.tracking_code = tracking;
+      }
+
+      pub fn cancel(self: *Order, reason: []const u8) void {
+          self.is_cancelled = true;
+          self.cancel_reason = reason;
+      }
+  };
+
+  pub fn main() void {
+      var order = Order{ .id = "ord_123" };
+      order.ship("TRK-777");
+      order.cancel("Customer changed mind");
+
+      std.debug.print(
+          "[BAD] Order {s} | is_paid={} | is_shipped={} ({?s}) | is_cancelled={} ({?s})\n",
+          .{
+              order.id,
+              order.is_paid,
+              order.is_shipped,
+              order.tracking_code,
+              order.is_cancelled,
+              order.cancel_reason,
+          },
+      );
+  }
+#+end_src
+
+**** GOOD — Separate state structs expose only legal transition methods
+
+#+begin_src zig :tangle src/zig/03_order_state_good.zig
+  // Stage 2A (GOOD): Encoding States as distinct Zig structs (Typestate Pattern).
+  // ShippedOrder has NO `.cancel()`; CancelledOrder has NO `.ship()`!
+
+  const std = @import("std");
+
+  const DraftOrder = struct {
+      id: []const u8,
+
+      pub fn pay(self: DraftOrder, amount_cents: u64) PaidOrder {
+          return .{ .id = self.id, .amount_cents = amount_cents };
+      }
+
+      pub fn cancel(self: DraftOrder, reason: []const u8) CancelledOrder {
+          return .{ .id = self.id, .reason = reason };
+      }
+  };
+
+  const PaidOrder = struct {
+      id: []const u8,
+      amount_cents: u64,
+
+      pub fn ship(self: PaidOrder, tracking_code: []const u8) ShippedOrder {
+          return .{
+              .id = self.id,
+              .amount_cents = self.amount_cents,
+              .tracking_code = tracking_code,
+          };
+      }
+
+      pub fn cancel(self: PaidOrder, reason: []const u8) CancelledOrder {
+          return .{ .id = self.id, .reason = reason };
+      }
+  };
+
+  const ShippedOrder = struct {
+      id: []const u8,
+      amount_cents: u64,
+      tracking_code: []const u8,
+  };
+
+  const CancelledOrder = struct {
+      id: []const u8,
+      reason: []const u8,
+  };
+
+  pub fn main() void {
+      const shipped = (DraftOrder{ .id = "ord_123" }).pay(4900).ship("TRK-777");
+      const cancelled = (DraftOrder{ .id = "ord_456" }).pay(1900).cancel("Out of stock");
+
+      std.debug.print(
+          "[GOOD] Shipped: {s} ({d}c, {s})\n",
+          .{ shipped.id, shipped.amount_cents, shipped.tracking_code },
+      );
+      std.debug.print(
+          "[GOOD] Cancelled: {s} ({s})\n",
+          .{ cancelled.id, cancelled.reason },
+      );
+  }
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects shipped.cancel() as non-existent member
+
+#+begin_src zig :tangle src/zig/03_order_state_good_fail.zig
+  // Stage 2A (IMPOSSIBLE TO COMPILE): Illegal transitions do not exist on the type.
+
+  const DraftOrder = struct {
+      id: []const u8,
+
+      pub fn pay(self: DraftOrder, amount_cents: u64) PaidOrder {
+          return .{ .id = self.id, .amount_cents = amount_cents };
+      }
+  };
+
+  const PaidOrder = struct {
+      id: []const u8,
+      amount_cents: u64,
+
+      pub fn ship(self: PaidOrder, tracking_code: []const u8) ShippedOrder {
+          return .{
+              .id = self.id,
+              .amount_cents = self.amount_cents,
+              .tracking_code = tracking_code,
+          };
+      }
+  };
+
+  const ShippedOrder = struct {
+      id: []const u8,
+      amount_cents: u64,
+      tracking_code: []const u8,
+  };
+
+  pub fn main() void {
+      const shipped = (DraftOrder{ .id = "ord_123" }).pay(4900).ship("TRK-777");
+
+      // Compile Error: no field or member function named 'cancel' in 'ShippedOrder'
+      _ = shipped.cancel("Too late!");
+  }
+#+end_src
+
+
+** Stage 2B — The Half-Initialized Config (Typestate Builder)
+
+*The Scenario:*
+Almost every service initializes clients with a fluent builder: ~ConfigBuilder~ with required ~host~ and ~apiKey~, plus an optional ~timeout~ (defaulting to 30s). A developer — or an AI agent wiring up a new microservice — calls ~ConfigBuilder().timeout(10).build()~ and forgets ~host~ or ~apiKey~. The code compiles cleanly, passes lint, deploys to staging, and crashes on boot with a runtime "missing config" error.
+
+*The Goal:*
+Track required-field completeness *inside the builder's type parameters* (~hasHost~, ~hasApiKey~). Setters can be called in *any* order, optional fields work anywhere, and ~.build()~ only compiles once *every* required field has been provided.
+
+*** TypeScript — Generic Presence Flags + Zero-Cost Phantom Marker
+
+*Subtle TypeScript lesson:* Because TypeScript is structurally typed, unused generic parameters get erased! Adding ~declare readonly __state: readonly [HasHost, HasApiKey]~ preserves the type state with zero runtime cost.
+
+**** BAD — Classic builder compiles half-initialized config and throws at runtime
+
+#+begin_src typescript :tangle src/typescript/04_config_builder_bad.ts
+  // Stage 2B (BAD): Classic fluent Builder — allows a half-initialized config
+  // to compile and explode at runtime.
+
+  type AppConfig = {
+    host: string;
+    apiKey: string;
+    timeoutSec: number;
+  };
+
+  class ConfigBuilder {
+    private _host?: string;
+    private _apiKey?: string;
+    private _timeoutSec = 30;
+
+    host(host: string): this {
+      this._host = host;
+      return this;
+    }
+
+    apiKey(key: string): this {
+      this._apiKey = key;
+      return this;
+    }
+
+    timeout(seconds: number): this {
+      this._timeoutSec = seconds;
+      return this;
+    }
+
+    build(): AppConfig {
+      if (!this._host || !this._apiKey) {
+        throw new Error(
+          `Runtime crash! Half-initialized config: host=${this._host}, apiKey=${this._apiKey}`
+        );
+      }
+      return {
+        host: this._host,
+        apiKey: this._apiKey,
+        timeoutSec: this._timeoutSec,
+      };
+    }
+  }
+
+  try {
+    // Compiles with zero warnings, crashes in production!
+    const cfg = new ConfigBuilder().timeout(10).build();
+    console.log(cfg);
+  } catch (err) {
+    console.log("[BAD] Caught runtime failure:", (err as Error).message);
+  }
+#+end_src
+
+**** GOOD — Typestate builder requires host and apiKey in any order before .build()
+
+#+begin_src typescript :tangle src/typescript/04_config_builder_good.ts
+  // Stage 2B (GOOD): TypeState Builder Pattern.
+  // Generic boolean flags track required fields; .build() only exists once both are set.
+
+  type AppConfig = {
+    readonly host: string;
+    readonly apiKey: string;
+    readonly timeoutSec: number;
+  };
+
+  class ConfigBuilder<
+    HasHost extends boolean = false,
+    HasApiKey extends boolean = false,
+  > {
+    // Phantom marker (zero runtime cost) — prevents structural type erasure
+    declare readonly __state: readonly [HasHost, HasApiKey];
+
+    private constructor(
+      private readonly _host: string | undefined,
+      private readonly _apiKey: string | undefined,
+      private readonly _timeoutSec: number
+    ) {}
+
+    static create(): ConfigBuilder<false, false> {
+      return new ConfigBuilder(undefined, undefined, 30);
+    }
+
+    host(host: string): ConfigBuilder<true, HasApiKey> {
+      return new ConfigBuilder(host, this._apiKey, this._timeoutSec);
+    }
+
+    apiKey(key: string): ConfigBuilder<HasHost, true> {
+      return new ConfigBuilder(this._host, key, this._timeoutSec);
+    }
+
+    timeout(seconds: number): ConfigBuilder<HasHost, HasApiKey> {
+      return new ConfigBuilder(this._host, this._apiKey, seconds);
+    }
+
+    build(this: ConfigBuilder<true, true>): AppConfig {
+      return {
+        host: this._host!,
+        apiKey: this._apiKey!,
+        timeoutSec: this._timeoutSec,
+      };
+    }
+  }
+
+  // Order of required setters doesn't matter — both compile & run cleanly!
+  const cfg1 = ConfigBuilder.create()
+    .host("https://api.ubuntuhive.tech")
+    .apiKey("sk_live_abc123")
+    .timeout(15)
+    .build();
+
+  const cfg2 = ConfigBuilder.create()
+    .apiKey("sk_live_xyz789")
+    .host("https://edge.ubuntuhive.tech")
+    .build();
+
+  console.log("[GOOD] cfg1:", cfg1);
+  console.log("[GOOD] cfg2:", cfg2);
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects .build() when host or apiKey is missing (TS2684)
+
+#+begin_src typescript :tangle src/typescript/04_config_builder_good_fail.ts
+  // Stage 2B (IMPOSSIBLE TO COMPILE): Half-initialized config rejected at compile time.
+
+  type AppConfig = {
+    readonly host: string;
+    readonly apiKey: string;
+    readonly timeoutSec: number;
+  };
+
+  class ConfigBuilder<
+    HasHost extends boolean = false,
+    HasApiKey extends boolean = false,
+  > {
+    // Phantom marker (zero runtime cost) — prevents structural type erasure
+    declare readonly __state: readonly [HasHost, HasApiKey];
+
+    private constructor(
+      private readonly _host: string | undefined,
+      private readonly _apiKey: string | undefined,
+      private readonly _timeoutSec: number
+    ) {}
+
+    static create(): ConfigBuilder<false, false> {
+      return new ConfigBuilder(undefined, undefined, 30);
+    }
+
+    host(host: string): ConfigBuilder<true, HasApiKey> {
+      return new ConfigBuilder(host, this._apiKey, this._timeoutSec);
+    }
+
+    apiKey(key: string): ConfigBuilder<HasHost, true> {
+      return new ConfigBuilder(this._host, key, this._timeoutSec);
+    }
+
+    timeout(seconds: number): ConfigBuilder<HasHost, HasApiKey> {
+      return new ConfigBuilder(this._host, this._apiKey, seconds);
+    }
+
+    build(this: ConfigBuilder<true, true>): AppConfig {
+      return {
+        host: this._host!,
+        apiKey: this._apiKey!,
+        timeoutSec: this._timeoutSec,
+      };
+    }
+  }
+
+  // Compile Error 1: Missing BOTH host and apiKey
+  const emptyCfg = ConfigBuilder.create().timeout(10).build();
+
+  // Compile Error 2: Still missing apiKey
+  const partialCfg = ConfigBuilder.create()
+    .host("https://api.ubuntuhive.tech")
+    .build();
+
+  console.log(emptyCfg, partialCfg);
+#+end_src
+
+*** Mojo — Compile-Time ~Bool~ Parameters + ~comptime assert~
+
+**** BAD — Classic builder compiles and raises an Error at runtime
+
+#+begin_src mojo :tangle src/mojo/04_config_builder_bad.mojo
+  # Stage 2B (BAD): Classic Builder — allows half-initialized config to compile
+  # and raise an error at runtime.
+
+
+  @fieldwise_init
+  struct AppConfig(Copyable, Movable, Writable):
+      var host: String
+      var api_key: String
+      var timeout_sec: Int
+
+
+  struct ConfigBuilder(Movable):
+      var _host: Optional[String]
+      var _api_key: Optional[String]
+      var _timeout_sec: Int
+
+      def __init__(out self):
+          self._host = None
+          self._api_key = None
+          self._timeout_sec = 30
+
+      def timeout(deinit self, seconds: Int) -> Self:
+          self._timeout_sec = seconds
+          return self^
+
+      def build(deinit self) raises -> AppConfig:
+          if not self._host:
+              raise Error("Runtime crash! Half-initialized config: missing host")
+          if not self._api_key:
+              raise Error("Runtime crash! Half-initialized config: missing api_key")
+          return AppConfig(
+              self._host.take(), self._api_key.take(), self._timeout_sec
+          )
+
+
+  def main():
+      try:
+          # Compiles cleanly, blows up at runtime!
+          var cfg = ConfigBuilder().timeout(10).build()
+          print(cfg.host)
+      except err:
+          print("[BAD] Caught runtime failure:", err)
+#+end_src
+
+**** GOOD — Parameterized ConfigBuilder[has_host, has_api_key] enforces completeness
+
+#+begin_src mojo :tangle src/mojo/04_config_builder_good.mojo
+  # Stage 2B (GOOD): Parameterized Typestate Builder in Mojo.
+  # Compile-time Bool parameters track required fields; '.build()' asserts both at comptime!
+
+
+  @fieldwise_init
+  struct AppConfig(Copyable, Movable, Writable):
+      var host: String
+      var api_key: String
+      var timeout_sec: Int
+
+
+  struct ConfigBuilder[has_host: Bool = False, has_api_key: Bool = False](Movable):
+      var _host: String
+      var _api_key: String
+      var _timeout_sec: Int
+
+      def __init__(out self):
+          self._host = ""
+          self._api_key = ""
+          self._timeout_sec = 30
+
+      def __init__(out self, var host: String, var api_key: String, timeout_sec: Int):
+          self._host = host^
+          self._api_key = api_key^
+          self._timeout_sec = timeout_sec
+
+      def host(deinit self, value: String) -> ConfigBuilder[True, Self.has_api_key]:
+          return ConfigBuilder[True, Self.has_api_key](
+              value, self._api_key^, self._timeout_sec
+          )
+
+      def api_key(deinit self, value: String) -> ConfigBuilder[Self.has_host, True]:
+          return ConfigBuilder[Self.has_host, True](
+              self._host^, value, self._timeout_sec
+          )
+
+      def timeout(
+          deinit self, seconds: Int
+      ) -> ConfigBuilder[Self.has_host, Self.has_api_key]:
+          return ConfigBuilder[Self.has_host, Self.has_api_key](
+              self._host^, self._api_key^, seconds
+          )
+
+      def build(deinit self) -> AppConfig:
+          comptime assert Self.has_host, "Cannot build Config: missing required 'host'"
+          comptime assert (
+              Self.has_api_key
+          ), "Cannot build Config: missing required 'api_key'"
+          return AppConfig(self._host^, self._api_key^, self._timeout_sec)
+
+
+  def main():
+      var cfg1 = (
+          ConfigBuilder()
+          .host("https://api.ubuntuhive.tech")
+          .api_key("sk_live_abc123")
+          .timeout(15)
+          .build()
+      )
+      var cfg2 = (
+          ConfigBuilder()
+          .api_key("sk_live_xyz789")
+          .host("https://edge.ubuntuhive.tech")
+          .build()
+      )
+      print("[GOOD] cfg1:", cfg1.host, cfg1.api_key, cfg1.timeout_sec)
+      print("[GOOD] cfg2:", cfg2.host, cfg2.api_key, cfg2.timeout_sec)
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — comptime assert rejects half-initialized ConfigBuilder at compile time
+
+#+begin_src mojo :tangle src/mojo/04_config_builder_good_fail.mojo
+  # Stage 2B (IMPOSSIBLE TO COMPILE): Half-initialized Config rejected at comptime!
+
+
+  @fieldwise_init
+  struct AppConfig(Copyable, Movable, Writable):
+      var host: String
+      var api_key: String
+      var timeout_sec: Int
+
+
+  struct ConfigBuilder[has_host: Bool = False, has_api_key: Bool = False](Movable):
+      var _host: String
+      var _api_key: String
+      var _timeout_sec: Int
+
+      def __init__(out self):
+          self._host = ""
+          self._api_key = ""
+          self._timeout_sec = 30
+
+      def __init__(out self, var host: String, var api_key: String, timeout_sec: Int):
+          self._host = host^
+          self._api_key = api_key^
+          self._timeout_sec = timeout_sec
+
+      def host(deinit self, value: String) -> ConfigBuilder[True, Self.has_api_key]:
+          return ConfigBuilder[True, Self.has_api_key](
+              value, self._api_key^, self._timeout_sec
+          )
+
+      def api_key(deinit self, value: String) -> ConfigBuilder[Self.has_host, True]:
+          return ConfigBuilder[Self.has_host, True](
+              self._host^, value, self._timeout_sec
+          )
+
+      def timeout(
+          deinit self, seconds: Int
+      ) -> ConfigBuilder[Self.has_host, Self.has_api_key]:
+          return ConfigBuilder[Self.has_host, Self.has_api_key](
+              self._host^, self._api_key^, seconds
+          )
+
+      def build(deinit self) -> AppConfig:
+          comptime assert Self.has_host, "Cannot build Config: missing required 'host'"
+          comptime assert (
+              Self.has_api_key
+          ), "Cannot build Config: missing required 'api_key'"
+          return AppConfig(self._host^, self._api_key^, self._timeout_sec)
+
+
+  def main():
+      # Compile Error: comptime assert fails — missing required 'api_key'
+      var partial = (
+          ConfigBuilder()
+          .host("https://api.ubuntuhive.tech")
+          .timeout(10)
+          .build()
+      )
+      print(partial.host)
+#+end_src
+
+*** Rust — ~PhantomData~ Marker Structs
+
+Zero-sized marker types (~NoHost~/~HasHost~, ~NoApiKey~/~HasApiKey~) ensure ~impl ConfigBuilder<HasHost, HasApiKey>~ only exposes ~.build()~ when both required fields are set.
+
+**** BAD — Classic builder compiles and returns Err at runtime
+
+#+begin_src rust :tangle src/rust/04_config_builder_bad.rs
+  // Stage 2B (BAD): Classic Builder — compiles cleanly with missing required fields
+  // and returns an Err at runtime.
+
+  #[allow(dead_code)]
+  #[derive(Debug)]
+  struct AppConfig {
+      host: String,
+      api_key: String,
+      timeout_sec: u64,
+  }
+
+  struct ConfigBuilder {
+      host: Option<String>,
+      api_key: Option<String>,
+      timeout_sec: u64,
+  }
+
+  impl ConfigBuilder {
+      fn new() -> Self {
+          Self {
+              host: None,
+              api_key: None,
+              timeout_sec: 30,
+          }
+      }
+
+      fn timeout(mut self, seconds: u64) -> Self {
+          self.timeout_sec = seconds;
+          self
+      }
+
+      fn build(self) -> Result<AppConfig, String> {
+          let host = self
+              .host
+              .ok_or_else(|| "Runtime crash! Half-initialized config: missing host".to_string())?;
+          let api_key = self
+              .api_key
+              .ok_or_else(|| "Runtime crash! Half-initialized config: missing api_key".to_string())?;
+          Ok(AppConfig {
+              host,
+              api_key,
+              timeout_sec: self.timeout_sec,
+          })
+      }
+  }
+
+  fn main() {
+      match ConfigBuilder::new().timeout(10).build() {
+          Ok(cfg) => println!("{:?}", cfg),
+          Err(err) => println!("[BAD] Caught runtime failure: {err}"),
+      }
+  }
+#+end_src
+
+**** GOOD — PhantomData markers unlock .build() only on ConfigBuilder<HasHost, HasApiKey>
+
+#+begin_src rust :tangle src/rust/04_config_builder_good.rs
+  // Stage 2B (GOOD): TypeState Builder Pattern with PhantomData.
+  // Zero-sized marker types ensure `.build()` only compiles once BOTH host & api_key are set!
+
+  use std::marker::PhantomData;
+
+  #[allow(dead_code)]
+  #[derive(Debug)]
+  struct AppConfig {
+      host: String,
+      api_key: String,
+      timeout_sec: u64,
+  }
+
+  struct NoHost;
+  struct HasHost;
+  struct NoApiKey;
+  struct HasApiKey;
+
+  struct ConfigBuilder<H, K> {
+      host: Option<String>,
+      api_key: Option<String>,
+      timeout_sec: u64,
+      _markers: PhantomData<(H, K)>,
+  }
+
+  impl ConfigBuilder<NoHost, NoApiKey> {
+      fn new() -> Self {
+          Self {
+              host: None,
+              api_key: None,
+              timeout_sec: 30,
+              _markers: PhantomData,
+          }
+      }
+  }
+
+  impl<H, K> ConfigBuilder<H, K> {
+      fn host(self, host: &str) -> ConfigBuilder<HasHost, K> {
+          ConfigBuilder {
+              host: Some(host.to_string()),
+              api_key: self.api_key,
+              timeout_sec: self.timeout_sec,
+              _markers: PhantomData,
+          }
+      }
+
+      fn api_key(self, key: &str) -> ConfigBuilder<H, HasApiKey> {
+          ConfigBuilder {
+              host: self.host,
+              api_key: Some(key.to_string()),
+              timeout_sec: self.timeout_sec,
+              _markers: PhantomData,
+          }
+      }
+
+      fn timeout(mut self, seconds: u64) -> Self {
+          self.timeout_sec = seconds;
+          self
+      }
+  }
+
+  impl ConfigBuilder<HasHost, HasApiKey> {
+      fn build(self) -> AppConfig {
+          AppConfig {
+              host: self.host.expect("guaranteed by HasHost typestate"),
+              api_key: self.api_key.expect("guaranteed by HasApiKey typestate"),
+              timeout_sec: self.timeout_sec,
+          }
+      }
+  }
+
+  fn main() {
+      let cfg1 = ConfigBuilder::new()
+          .host("https://api.ubuntuhive.tech")
+          .api_key("sk_live_abc123")
+          .timeout(15)
+          .build();
+
+      let cfg2 = ConfigBuilder::new()
+          .api_key("sk_live_xyz789")
+          .host("https://edge.ubuntuhive.tech")
+          .build();
+
+      println!("[GOOD] cfg1: {:?}", cfg1);
+      println!("[GOOD] cfg2: {:?}", cfg2);
+  }
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — Compiler rejects .build() on ConfigBuilder<HasHost, NoApiKey> (E0599)
+
+#+begin_src rust :tangle src/rust/04_config_builder_good_fail.rs
+  // Stage 2B (IMPOSSIBLE TO COMPILE): `.build()` does not exist on ConfigBuilder<HasHost, NoApiKey>!
+
+  use std::marker::PhantomData;
+
+  struct AppConfig {
+      host: String,
+      api_key: String,
+      timeout_sec: u64,
+  }
+
+  struct NoHost;
+  struct HasHost;
+  struct NoApiKey;
+  struct HasApiKey;
+
+  struct ConfigBuilder<H, K> {
+      host: Option<String>,
+      api_key: Option<String>,
+      timeout_sec: u64,
+      _markers: PhantomData<(H, K)>,
+  }
+
+  impl ConfigBuilder<NoHost, NoApiKey> {
+      fn new() -> Self {
+          Self {
+              host: None,
+              api_key: None,
+              timeout_sec: 30,
+              _markers: PhantomData,
+          }
+      }
+  }
+
+  impl<H, K> ConfigBuilder<H, K> {
+      fn host(self, host: &str) -> ConfigBuilder<HasHost, K> {
+          ConfigBuilder {
+              host: Some(host.to_string()),
+              api_key: self.api_key,
+              timeout_sec: self.timeout_sec,
+              _markers: PhantomData,
+          }
+      }
+
+      fn timeout(mut self, seconds: u64) -> Self {
+          self.timeout_sec = seconds;
+          self
+      }
+  }
+
+  impl ConfigBuilder<HasHost, HasApiKey> {
+      fn build(self) -> AppConfig {
+          AppConfig {
+              host: self.host.unwrap(),
+              api_key: self.api_key.unwrap(),
+              timeout_sec: self.timeout_sec,
+          }
+      }
+  }
+
+  fn main() {
+      // Compile Error E0599: `build` only exists for ConfigBuilder<HasHost, HasApiKey>
+      let _partial = ConfigBuilder::new()
+          .host("https://api.ubuntuhive.tech")
+          .timeout(10)
+          .build();
+  }
+#+end_src
+
+*** Zig — ~comptime~ Generic Type Constructor + ~@compileError~
+
+**** BAD — Classic builder compiles and returns error.MissingHost at runtime
+
+#+begin_src zig :tangle src/zig/04_config_builder_bad.zig
+  // Stage 2B (BAD): Classic Builder — compiles cleanly with missing required fields
+  // and fails at runtime with an error.
+
+  const std = @import("std");
+
+  const AppConfig = struct {
+      host: []const u8,
+      api_key: []const u8,
+      timeout_sec: u64,
+  };
+
+  const ConfigBuilder = struct {
+      _host: ?[]const u8 = null,
+      _api_key: ?[]const u8 = null,
+      _timeout_sec: u64 = 30,
+
+      pub fn timeout(self: ConfigBuilder, seconds: u64) ConfigBuilder {
+          var next = self;
+          next._timeout_sec = seconds;
+          return next;
+      }
+
+      pub fn build(self: ConfigBuilder) !AppConfig {
+          const h = self._host orelse return error.MissingHost;
+          const k = self._api_key orelse return error.MissingApiKey;
+          return .{ .host = h, .api_key = k, .timeout_sec = self._timeout_sec };
+      }
+  };
+
+  pub fn main() void {
+      const result = (ConfigBuilder{}).timeout(10).build();
+      if (result) |cfg| {
+          std.debug.print("Config: {s}\n", .{cfg.host});
+      } else |err| {
+          std.debug.print("[BAD] Caught runtime failure: {s}\n", .{@errorName(err)});
+      }
+  }
+#+end_src
+
+**** GOOD — comptime ConfigBuilder(has_host, has_api_key) verifies both fields at build
+
+#+begin_src zig :tangle src/zig/04_config_builder_good.zig
+  // Stage 2B (GOOD): Zig `comptime` TypeState Builder.
+  // Parameterized bool flags track required fields; `.build()` uses `@compileError`!
+
+  const std = @import("std");
+
+  const AppConfig = struct {
+      host: []const u8,
+      api_key: []const u8,
+      timeout_sec: u64,
+  };
+
+  fn ConfigBuilder(comptime has_host: bool, comptime has_api_key: bool) type {
+      return struct {
+          const Self = @This();
+          _host: []const u8 = "",
+          _api_key: []const u8 = "",
+          _timeout_sec: u64 = 30,
+
+          pub fn host(self: Self, h: []const u8) ConfigBuilder(true, has_api_key) {
+              return .{ ._host = h, ._api_key = self._api_key, ._timeout_sec = self._timeout_sec };
+          }
+
+          pub fn apiKey(self: Self, k: []const u8) ConfigBuilder(has_host, true) {
+              return .{ ._host = self._host, ._api_key = k, ._timeout_sec = self._timeout_sec };
+          }
+
+          pub fn timeout(self: Self, seconds: u64) Self {
+              var next = self;
+              next._timeout_sec = seconds;
+              return next;
+          }
+
+          pub fn build(self: Self) AppConfig {
+              comptime {
+                  if (!has_host) @compileError("Cannot build Config: missing required 'host'");
+                  if (!has_api_key) @compileError("Cannot build Config: missing required 'api_key'");
+              }
+              return .{
+                  .host = self._host,
+                  .api_key = self._api_key,
+                  .timeout_sec = self._timeout_sec,
+              };
+          }
+      };
+  }
+
+  pub fn main() void {
+      const cfg1 = (ConfigBuilder(false, false){})
+          .host("https://api.ubuntuhive.tech")
+          .apiKey("sk_live_abc123")
+          .timeout(15)
+          .build();
+
+      const cfg2 = (ConfigBuilder(false, false){})
+          .apiKey("sk_live_xyz789")
+          .host("https://edge.ubuntuhive.tech")
+          .build();
+
+      std.debug.print("[GOOD] cfg1: {s} ({s}, {d}s)\n", .{ cfg1.host, cfg1.api_key, cfg1.timeout_sec });
+      std.debug.print("[GOOD] cfg2: {s} ({s}, {d}s)\n", .{ cfg2.host, cfg2.api_key, cfg2.timeout_sec });
+  }
+#+end_src
+
+**** IMPOSSIBLE TO COMPILE — @compileError rejects half-initialized config before runtime
+
+#+begin_src zig :tangle src/zig/04_config_builder_good_fail.zig
+  // Stage 2B (IMPOSSIBLE TO COMPILE): Half-initialized Config rejected by `@compileError`!
+
+  const AppConfig = struct {
+      host: []const u8,
+      api_key: []const u8,
+      timeout_sec: u64,
+  };
+
+  fn ConfigBuilder(comptime has_host: bool, comptime has_api_key: bool) type {
+      return struct {
+          const Self = @This();
+          _host: []const u8 = "",
+          _api_key: []const u8 = "",
+          _timeout_sec: u64 = 30,
+
+          pub fn host(self: Self, h: []const u8) ConfigBuilder(true, has_api_key) {
+              return .{ ._host = h, ._api_key = self._api_key, ._timeout_sec = self._timeout_sec };
+          }
+
+          pub fn timeout(self: Self, seconds: u64) Self {
+              var next = self;
+              next._timeout_sec = seconds;
+              return next;
+          }
+
+          pub fn build(self: Self) AppConfig {
+              comptime {
+                  if (!has_host) @compileError("Cannot build Config: missing required 'host'");
+                  if (!has_api_key) @compileError("Cannot build Config: missing required 'api_key'");
+              }
+              return .{
+                  .host = self._host,
+                  .api_key = self._api_key,
+                  .timeout_sec = self._timeout_sec,
+              };
+          }
+      };
+  }
+
+  pub fn main() void {
+      // Compile Error: @compileError("Cannot build Config: missing required 'api_key'")
+      const partial = (ConfigBuilder(false, false){})
+          .host("https://api.ubuntuhive.tech")
+          .timeout(10)
+          .build();
+      _ = partial;
+  }
+#+end_src
+
+
+* Stage 3 — Going Beyond Plain Types: ~comptime~, Macros & Compile-Time DSLs
+
+*The Scenario:*
+Plain typestates eliminate huge classes of bugs, yet two real-world cracks remain:
+1. *Boilerplate & spec drift:* Hand-writing dozens of state classes and transition methods gets repetitive fast — and nothing stops a developer (or AI agent) from accidentally wiring an illegal edge like ~Shipped -> Cancelled~ inside the state machine definition itself.
+2. *Domain-value & graph-level invariants:* Basic types alone don't check that an endpoint URL uses ~https://~ (never ~http://~), that a service port is unprivileged (~>= 1024~), that an API key matches ~sk_live_...~, or that every terminal state in your workflow graph genuinely has *zero* outgoing transitions.
+
+*The Goal:*
+Lift the entire state graph and domain validation rules into a *compile-time DSL* — using type-level graphs in TypeScript, ~comptime~ evaluation in Mojo and Zig, and declarative macros + ~const~ evaluation in Rust. Now invalid transition graphs, illegal transitions, and malformed config values are all impossible to compile.
+
+** TypeScript — Type-Level State Graph + Template Literal DSL
+
+*** BAD — Stringly-typed transitions and unvalidated http:// / tracking literals
+
+#+begin_src typescript :tangle src/typescript/05_dsl_bad.ts
+  // Stage 3 (BAD): Stringly-typed transition engine + unvalidated config literals.
+  // Even an AI agent hallucinating "Shipped" -> "Cancelled" or an http:// URL compiles cleanly!
+
+  type Order = { id: string; state: string };
+
+  function transition(order: Order, nextState: string): Order {
+    return { ...order, state: nextState };
+  }
+
+  const shipped: Order = { id: "ord_123", state: "Shipped" };
+  const corrupted = transition(shipped, "Cancelled");
+  const insecureHost = "http://prod.internal"; // Not HTTPS!
+  const badTracking = "NOT-A-TRACKING-CODE";
+
+  console.log("[BAD] Corrupted order:", corrupted, { insecureHost, badTracking });
+#+end_src
+
+*** GOOD — Single ORDER_DSL drives valid edges, AssertTerminal, and template-literal formats
+
+#+begin_src typescript :tangle src/typescript/05_dsl_good.ts
+  // Stage 3 (GOOD): Type-level Compile-Time State Machine DSL + Domain Literal Constraints.
+  // One declarative transition graph drives every valid edge AND validates terminal invariants.
+
+  const ORDER_DSL = {
+    Draft: ["Paid", "Cancelled"],
+    Paid: ["Shipped", "Cancelled"],
+    Shipped: [],
+    Cancelled: [],
+  } as const;
+
+  type OrderGraph = typeof ORDER_DSL;
+  type OrderState = keyof OrderGraph;
+  type AllowedNext<S extends OrderState> = OrderGraph[S][number];
+
+  // Compile-time graph invariant: terminal states MUST have zero outgoing edges
+  type AssertTerminal<G extends Record<string, readonly string[]>, S extends keyof G> =
+    G[S] extends readonly [] ? true : never;
+
+  const _shippedIsTerminal: AssertTerminal<OrderGraph, "Shipped"> = true;
+  const _cancelledIsTerminal: AssertTerminal<OrderGraph, "Cancelled"> = true;
+
+  // Template-literal domain constraints (zero runtime cost)
+  type HttpsUrl = `https://${string}`;
+  type ApiKey = `sk_live_${string}`;
+  type TrackingCode = `TRK-${number}`;
+
+  type TransitionPayload = {
+    Paid: { readonly amountCents: number };
+    Shipped: { readonly tracking: TrackingCode; readonly webhook: HttpsUrl };
+    Cancelled: { readonly reason: string };
+    Draft: never;
+  };
+
+  class OrderMachine<S extends OrderState> {
+    private constructor(
+      public readonly id: string,
+      public readonly state: S,
+      public readonly history: readonly string[]
+    ) {}
+
+    static draft(id: `ord_${number}`): OrderMachine<"Draft"> {
+      return new OrderMachine(id, "Draft", ["Draft"]);
+    }
+
+    transition<Next extends AllowedNext<S>>(
+      next: Next,
+      payload: TransitionPayload[Next]
+    ): OrderMachine<Next> {
+      return new OrderMachine(this.id, next, [
+        ...this.history,
+        `${next}(${JSON.stringify(payload)})`,
+      ]);
+    }
+  }
+
+  const apiKey: ApiKey = "sk_live_ubuntu_2026";
+  const shipped = OrderMachine.draft("ord_123")
+    .transition("Paid", { amountCents: 4900 })
+    .transition("Shipped", {
+      tracking: "TRK-777",
+      webhook: "https://hooks.ubuntuhive.tech/orders",
+    });
+
+  console.log("[GOOD DSL] Shipped:", shipped.id, shipped.state, shipped.history, {
+    apiKey,
+    _shippedIsTerminal,
+    _cancelledIsTerminal,
+  });
+#+end_src
+
+*** IMPOSSIBLE TO COMPILE — Compiler rejects Shipped->Cancelled, bad URL/tracking, and broken graphs
+
+#+begin_src typescript :tangle src/typescript/05_dsl_good_fail.ts
+  // Stage 3 (IMPOSSIBLE TO COMPILE): The compile-time DSL rejects illegal transitions,
+  // malformed domain literals, AND broken graph definitions!
+
+  const ORDER_DSL = {
+    Draft: ["Paid", "Cancelled"],
+    Paid: ["Shipped", "Cancelled"],
+    Shipped: [],
+    Cancelled: [],
+  } as const;
+
+  type OrderGraph = typeof ORDER_DSL;
+  type OrderState = keyof OrderGraph;
+  type AllowedNext<S extends OrderState> = OrderGraph[S][number];
+
+  type AssertTerminal<G extends Record<string, readonly string[]>, S extends keyof G> =
+    G[S] extends readonly [] ? true : never;
+
+  type HttpsUrl = `https://${string}`;
+  type TrackingCode = `TRK-${number}`;
+
+  type TransitionPayload = {
+    Paid: { readonly amountCents: number };
+    Shipped: { readonly tracking: TrackingCode; readonly webhook: HttpsUrl };
+    Cancelled: { readonly reason: string };
+    Draft: never;
+  };
+
+  class OrderMachine<S extends OrderState> {
+    private constructor(
+      public readonly id: string,
+      public readonly state: S
+    ) {}
+
+    static draft(id: `ord_${number}`): OrderMachine<"Draft"> {
+      return new OrderMachine(id, "Draft");
+    }
+
+    transition<Next extends AllowedNext<S>>(
+      next: Next,
+      payload: TransitionPayload[Next]
+    ): OrderMachine<Next> {
+      return new OrderMachine(this.id, next);
+    }
+  }
+
+  const shipped = OrderMachine.draft("ord_123")
+    .transition("Paid", { amountCents: 4900 })
+    .transition("Shipped", {
+      tracking: "TRK-777",
+      webhook: "https://hooks.ubuntuhive.tech/orders",
+    });
+
+  // Compile Error 1: "Cancelled" is not assignable to AllowedNext<"Shipped"> (never)
+  shipped.transition("Cancelled", { reason: "Too late" });
+
+  // Compile Error 2: Malformed domain literals rejected at compile time
+  OrderMachine.draft("ord_999")
+    .transition("Paid", { amountCents: 100 })
+    .transition("Shipped", {
+      tracking: "INVALID-CODE",
+      webhook: "http://insecure.local",
+    });
+
+  // Compile Error 3: Graph invariant rejects a broken DSL where Shipped isn't terminal
+  const BROKEN_DSL = {
+    Draft: ["Paid"],
+    Paid: ["Shipped"],
+    Shipped: ["Cancelled"],
+    Cancelled: [],
+  } as const;
+  const _mustFail: AssertTerminal<typeof BROKEN_DSL, "Shipped"> = true;
+  console.log(_mustFail);
+#+end_src
+
+** Mojo — ~comptime~ Graph Verification + Zero-Cost Endpoint DSL
+
+*** BAD — Runtime string state transitions and unvalidated insecure endpoints
+
+#+begin_src mojo :tangle src/mojo/05_comptime_dsl_bad.mojo
+  # Stage 3 (BAD): Runtime string state machine + unvalidated endpoint config.
+
+
+  def transition(state: String, next_state: String) -> String:
+      return next_state
+
+
+  def main():
+      var state = transition("Shipped", "Cancelled")
+      var endpoint = "http://prod.internal:80"  # Insecure HTTP & privileged port!
+      var api_key = "plain_bad_key"
+      print("[BAD] Corrupted state:", state, "| endpoint:", endpoint, "| key:", api_key)
+#+end_src
+
+*** GOOD — comptime graph invariant verification + compile-time endpoint validation
+
+#+begin_src mojo :tangle src/mojo/05_comptime_dsl_good.mojo
+  # Stage 3 (GOOD): Mojo 'comptime' State Machine DSL + Compile-Time Config Validator.
+  # Zero runtime checks: graph invariants, transitions, URLs, ports, and key prefixes
+  # are all verified by the compiler before a single instruction executes!
+
+  comptime DRAFT = 0
+  comptime PAID = 1
+  comptime SHIPPED = 2
+  comptime CANCELLED = 3
+  comptime NUM_STATES = 4
+
+
+  def is_terminal(state: Int) -> Bool:
+      return state == SHIPPED or state == CANCELLED
+
+
+  def can_transition(from_state: Int, to_state: Int) -> Bool:
+      if from_state == DRAFT:
+          return to_state == PAID or to_state == CANCELLED
+      if from_state == PAID:
+          return to_state == SHIPPED or to_state == CANCELLED
+      return False
+
+
+  def verify_graph_invariants() -> Bool:
+      # Verify at comptime that NO terminal state has any outgoing edge
+      for s in range(NUM_STATES):
+          if is_terminal(s):
+              for t in range(NUM_STATES):
+                  if can_transition(s, t):
+                      return False
+      return True
+
+
+  def state_name[state: Int]() -> StaticString:
+      comptime if state == DRAFT:
+          return "Draft"
+      elif state == PAID:
+          return "Paid"
+      elif state == SHIPPED:
+          return "Shipped"
+      else:
+          return "Cancelled"
+
+
+  struct OrderMachine[state: Int](Movable, Writable):
+      var id: String
+      var audit_trail: String
+
+      def __init__(out self, var id: String, var audit_trail: String):
+          self.id = id^
+          self.audit_trail = audit_trail^
+
+      @staticmethod
+      def draft[raw_id: StaticString]() -> OrderMachine[DRAFT]:
+          comptime assert verify_graph_invariants(), "Broken state machine graph!"
+          comptime assert raw_id.startswith("ord_"), "Order ID must start with 'ord_'"
+          return OrderMachine[DRAFT](String(raw_id), "Draft")
+
+      def transition[next_state: Int](
+          deinit self, note: String
+      ) -> OrderMachine[next_state]:
+          comptime assert can_transition(
+              Self.state, next_state
+          ), "Illegal order transition rejected at compile time!"
+          var trail = (
+              self.audit_trail
+              + " -> "
+              + String(state_name[next_state]())
+              + "("
+              + note
+              + ")"
+          )
+          return OrderMachine[next_state](self.id^, trail^)
+
+
+  def validated_endpoint[
+      url: StaticString, port: Int, api_key: StaticString
+  ]() -> String:
+      comptime assert url.startswith("https://"), "Endpoint URL must use https://"
+      comptime assert (
+          port >= 1024 and port <= 65535
+      ), "Port must be an unprivileged port (1024..65535)"
+      comptime assert api_key.startswith(
+          "sk_live_"
+      ), "API key must start with 'sk_live_'"
+      return String(url) + ":" + String(port)
+
+
+  def main():
+      var endpoint = validated_endpoint[
+          "https://hooks.ubuntuhive.tech", 8443, "sk_live_ubuntu_2026"
+      ]()
+      var shipped = (
+          OrderMachine[DRAFT]
+          .draft["ord_123"]()
+          .transition[PAID]("$49.00")
+          .transition[SHIPPED]("TRK-777")
+      )
+      print("[GOOD COMPTIME DSL] Order:", shipped.id, "| Trail:", shipped.audit_trail)
+      print("[GOOD COMPTIME DSL] Verified endpoint:", endpoint)
+#+end_src
+
+*** IMPOSSIBLE TO COMPILE — comptime assert rejects illegal transitions and insecure endpoints
+
+#+begin_src mojo :tangle src/mojo/05_comptime_dsl_good_fail.mojo
+  # Stage 3 (IMPOSSIBLE TO COMPILE): Mojo comptime DSL rejects illegal transitions
+  # AND malformed endpoint configs before runtime!
+
+  comptime DRAFT = 0
+  comptime PAID = 1
+  comptime SHIPPED = 2
+  comptime CANCELLED = 3
+
+
+  def can_transition(from_state: Int, to_state: Int) -> Bool:
+      if from_state == DRAFT:
+          return to_state == PAID or to_state == CANCELLED
+      if from_state == PAID:
+          return to_state == SHIPPED or to_state == CANCELLED
+      return False
+
+
+  struct OrderMachine[state: Int](Movable):
+      var id: String
+
+      def __init__(out self, var id: String):
+          self.id = id^
+
+      @staticmethod
+      def draft[raw_id: StaticString]() -> OrderMachine[DRAFT]:
+          comptime assert raw_id.startswith("ord_"), "Order ID must start with 'ord_'"
+          return OrderMachine[DRAFT](String(raw_id))
+
+      def transition[next_state: Int](deinit self) -> OrderMachine[next_state]:
+          comptime assert can_transition(
+              Self.state, next_state
+          ), "Illegal order transition rejected at compile time!"
+          return OrderMachine[next_state](self.id^)
+
+
+  def validated_endpoint[
+      url: StaticString, port: Int, api_key: StaticString
+  ]() -> String:
+      comptime assert url.startswith("https://"), "Endpoint URL must use https://"
+      comptime assert (
+          port >= 1024 and port <= 65535
+      ), "Port must be an unprivileged port (1024..65535)"
+      comptime assert api_key.startswith(
+          "sk_live_"
+      ), "API key must start with 'sk_live_'"
+      return String(url) + ":" + String(port)
+
+
+  def main():
+      var shipped = (
+          OrderMachine[DRAFT]
+          .draft["ord_123"]()
+          .transition[PAID]()
+          .transition[SHIPPED]()
+      )
+
+      # Compile Error 1: Illegal transition SHIPPED -> CANCELLED caught at comptime!
+      _ = shipped^.transition[CANCELLED]()
+
+      # Compile Error 2: Non-HTTPS endpoint & privileged port caught at comptime!
+      _ = validated_endpoint["http://insecure.local", 80, "bad_key"]()
+#+end_src
+
+** Rust — Declarative ~macro_rules! state_machine!~ + ~const~ Validation
+
+*Bonus compiler UX for AI agents:* When ~shipped.cancel(...)~ fails with ~E0599~, ~rustc~ does not just say no — it explicitly lists the valid states: ~the method was found for: Order<Draft>, Order<Paid>~.
+
+*** BAD — Runtime string transitions and unvalidated insecure endpoints
+
+#+begin_src rust :tangle src/rust/05_macro_dsl_bad.rs
+  // Stage 3 (BAD): Stringly-typed transition engine + unvalidated config literals.
+
+  fn transition<'a>(_current: &str, next: &'a str) -> &'a str {
+      next
+  }
+
+  fn main() {
+      let state = transition("Shipped", "Cancelled");
+      let endpoint = "http://prod.internal:80";
+      let api_key = "plain_bad_key";
+      println!("[BAD] Corrupted state: {state} | endpoint: {endpoint} | key: {api_key}");
+  }
+#+end_src
+
+*** GOOD — Declarative state_machine! macro generates zero-cost typestates + const endpoint checks
+
+#+begin_src rust :tangle src/rust/05_macro_dsl_good.rs
+  // Stage 3 (GOOD): Declarative `macro_rules! state_machine!` DSL + `const` config validation.
+  // Declare the graph ONCE — the macro generates zero-cost typestates & consuming transitions!
+
+  use std::marker::PhantomData;
+
+  macro_rules! state_machine {
+      (
+          $machine:ident {
+              initial: $init:ident;
+              states: [ $( $state:ident ),+ $(,)? ];
+              transitions: [
+                  $( $from:ident -- $event:ident ( $arg:ident : $arg_ty:ty ) --> $to:ident ),+ $(,)?
+              ];
+          }
+      ) => {
+          $(
+              #[derive(Debug)]
+              struct $state;
+          )+
+
+          #[derive(Debug)]
+          struct $machine<S> {
+              id: String,
+              audit_trail: Vec<String>,
+              _state: PhantomData<S>,
+          }
+
+          impl $machine<$init> {
+              fn new(id: &str) -> Self {
+                  Self {
+                      id: id.to_string(),
+                      audit_trail: vec![stringify!($init).to_string()],
+                      _state: PhantomData,
+                  }
+              }
+          }
+
+          $(
+              impl $machine<$from> {
+                  fn $event(mut self, $arg: $arg_ty) -> $machine<$to> {
+                      self.audit_trail.push(format!(
+                          "{}({:?})",
+                          stringify!($to),
+                          $arg
+                      ));
+                      $machine {
+                          id: self.id,
+                          audit_trail: self.audit_trail,
+                          _state: PhantomData,
+                      }
+                  }
+              }
+          )+
+      };
+  }
+
+  state_machine! {
+      Order {
+          initial: Draft;
+          states: [Draft, Paid, Shipped, Cancelled];
+          transitions: [
+              Draft -- pay(amount_cents: u64) --> Paid,
+              Draft -- cancel(reason: &str)   --> Cancelled,
+              Paid  -- ship(tracking: &str)   --> Shipped,
+              Paid  -- cancel(reason: &str)   --> Cancelled,
+          ];
+      }
+  }
+
+  const fn starts_with(s: &str, prefix: &str) -> bool {
+      let sb = s.as_bytes();
+      let pb = prefix.as_bytes();
+      if sb.len() < pb.len() {
+          return false;
+      }
+      let mut i = 0;
+      while i < pb.len() {
+          if sb[i] != pb[i] {
+              return false;
+          }
+          i += 1;
+      }
+      true
+  }
+
+  const fn validate_endpoint(url: &str, port: u16, api_key: &str) {
+      assert!(starts_with(url, "https://"), "Endpoint URL must use https://");
+      assert!(port >= 1024, "Port must be an unprivileged port (>= 1024)");
+      assert!(starts_with(api_key, "sk_live_"), "API key must start with 'sk_live_'");
+  }
+
+  const _: () = validate_endpoint("https://hooks.ubuntuhive.tech", 8443, "sk_live_ubuntu_2026");
+
+  fn main() {
+      let shipped = Order::new("ord_123").pay(4900).ship("TRK-777");
+      let cancelled_draft = Order::new("ord_456").cancel("Duplicate");
+      let cancelled_paid = Order::new("ord_789").pay(1900).cancel("Out of stock");
+
+      println!("[GOOD MACRO DSL] Shipped: {} | {:?}", shipped.id, shipped.audit_trail);
+      println!("[GOOD MACRO DSL] Cancelled Draft: {} | {:?}", cancelled_draft.id, cancelled_draft.audit_trail);
+      println!("[GOOD MACRO DSL] Cancelled Paid: {} | {:?}", cancelled_paid.id, cancelled_paid.audit_trail);
+  }
+#+end_src
+
+*** IMPOSSIBLE TO COMPILE — Compiler rejects insecure endpoint (E0080) and ungenerated shipped.cancel() (E0599)
+
+#+begin_src rust :tangle src/rust/05_macro_dsl_good_fail.rs
+  // Stage 3 (IMPOSSIBLE TO COMPILE): Macro DSL never generates illegal transitions,
+  // AND `const` validation rejects bad endpoints at compile time!
+
+  use std::marker::PhantomData;
+
+  macro_rules! state_machine {
+      (
+          $machine:ident {
+              initial: $init:ident;
+              states: [ $( $state:ident ),+ $(,)? ];
+              transitions: [
+                  $( $from:ident -- $event:ident ( $arg:ident : $arg_ty:ty ) --> $to:ident ),+ $(,)?
+              ];
+          }
+      ) => {
+          $( struct $state; )+
+
+          struct $machine<S> {
+              id: String,
+              _state: PhantomData<S>,
+          }
+
+          impl $machine<$init> {
+              fn new(id: &str) -> Self {
+                  Self { id: id.to_string(), _state: PhantomData }
+              }
+          }
+
+          $(
+              impl $machine<$from> {
+                  fn $event(self, _arg: $arg_ty) -> $machine<$to> {
+                      $machine { id: self.id, _state: PhantomData }
+                  }
+              }
+          )+
+      };
+  }
+
+  state_machine! {
+      Order {
+          initial: Draft;
+          states: [Draft, Paid, Shipped, Cancelled];
+          transitions: [
+              Draft -- pay(amount_cents: u64) --> Paid,
+              Draft -- cancel(reason: &str)   --> Cancelled,
+              Paid  -- ship(tracking: &str)   --> Shipped,
+              Paid  -- cancel(reason: &str)   --> Cancelled,
+          ];
+      }
+  }
+
+  const fn starts_with(s: &str, prefix: &str) -> bool {
+      let sb = s.as_bytes();
+      let pb = prefix.as_bytes();
+      if sb.len() < pb.len() {
+          return false;
+      }
+      let mut i = 0;
+      while i < pb.len() {
+          if sb[i] != pb[i] {
+              return false;
+          }
+          i += 1;
+      }
+      true
+  }
+
+  const fn validate_endpoint(url: &str, port: u16, api_key: &str) {
+      assert!(starts_with(url, "https://"), "Endpoint URL must use https://");
+      assert!(port >= 1024, "Port must be an unprivileged port (>= 1024)");
+      assert!(starts_with(api_key, "sk_live_"), "API key must start with 'sk_live_'");
+  }
+
+  // Compile Error 1 (E0080): Compile-time const panic on insecure endpoint!
+  const _: () = validate_endpoint("http://insecure.local", 80, "bad_key");
+
+  fn main() {
+      let shipped = Order::new("ord_123").pay(4900).ship("TRK-777");
+
+      // Compile Error 2 (E0599): Macro DSL never generated `.cancel()` on Order<Shipped>!
+      let _ = shipped.cancel("Too late!");
+  }
+#+end_src
+
+** Zig — Pure ~comptime~ StateMachine DSL + Graph Invariant Validator
+
+*No separate macro syntax:* Zig inspects ~OrderSpec~ using ordinary Zig loops at ~comptime~, rejects any graph that adds edges out of terminal states, and emits custom ~@compileError~ diagnostics.
+
+*** BAD — Runtime string transitions and unvalidated insecure endpoints
+
+#+begin_src zig :tangle src/zig/05_comptime_dsl_bad.zig
+  // Stage 3 (BAD): Runtime string transitions + unvalidated endpoint config.
+
+  const std = @import("std");
+
+  fn transition(_: []const u8, next: []const u8) []const u8 {
+      return next;
+  }
+
+  pub fn main() void {
+      const state = transition("Shipped", "Cancelled");
+      const endpoint = "http://prod.internal:80";
+      const api_key = "plain_bad_key";
+      std.debug.print(
+          "[BAD] Corrupted state: {s} | endpoint: {s} | key: {s}\n",
+          .{ state, endpoint, api_key },
+      );
+  }
+#+end_src
+
+*** GOOD — StateMachine(OrderSpec) validates graph invariants and edges at comptime
+
+#+begin_src zig :tangle src/zig/05_comptime_dsl_good.zig
+  // Stage 3 (GOOD): Pure Zig `comptime` StateMachine DSL + Graph Invariant Validator!
+  // Zero macro language needed: Zig inspects the declarative Spec at compile time,
+  // rejects broken graphs (edges out of terminal states), and enforces every transition!
+
+  const std = @import("std");
+
+  const OrderSpec = struct {
+      pub const State = enum { draft, paid, shipped, cancelled };
+      pub const initial: State = .draft;
+      pub const terminal = [_]State{ .shipped, .cancelled };
+      pub const transitions = [_]struct { from: State, to: State }{
+          .{ .from = .draft, .to = .paid },
+          .{ .from = .draft, .to = .cancelled },
+          .{ .from = .paid, .to = .shipped },
+          .{ .from = .paid, .to = .cancelled },
+      };
+  };
+
+  fn StateMachine(comptime Spec: type) type {
+      // Validate graph invariants AT COMPILE TIME before any code runs!
+      comptime {
+          for (Spec.transitions) |edge| {
+              for (Spec.terminal) |term| {
+                  if (edge.from == term) {
+                      @compileError("Invalid DSL graph: terminal state '" ++ @tagName(term) ++ "' cannot have outgoing transitions!");
+                  }
+              }
+          }
+      }
+
+      return struct {
+          pub fn allow(comptime from: Spec.State, comptime to: Spec.State) bool {
+              inline for (Spec.transitions) |edge| {
+                  if (edge.from == from and edge.to == to) return true;
+              }
+              return false;
+          }
+
+          pub fn Handle(comptime state: Spec.State) type {
+              return struct {
+                  id: []const u8,
+
+                  pub fn transition(self: @This(), comptime next: Spec.State) Handle(next) {
+                      comptime {
+                          if (!allow(state, next)) {
+                              @compileError("Illegal transition rejected at comptime: " ++ @tagName(state) ++ " -> " ++ @tagName(next));
+                          }
+                      }
+                      return .{ .id = self.id };
+                  }
+              };
+          }
+
+          pub fn start(comptime raw_id: []const u8) Handle(Spec.initial) {
+              comptime {
+                  if (!std.mem.startsWith(u8, raw_id, "ord_")) {
+                      @compileError("Order ID must start with 'ord_'");
+                  }
+              }
+              return .{ .id = raw_id };
+          }
+      };
+  }
+
+  fn validatedEndpoint(
+      comptime url: []const u8,
+      comptime port: u16,
+      comptime api_key: []const u8,
+  ) []const u8 {
+      comptime {
+          if (!std.mem.startsWith(u8, url, "https://")) {
+              @compileError("Endpoint URL must use https://");
+          }
+          if (port < 1024) {
+              @compileError("Port must be an unprivileged port (>= 1024)");
+          }
+          if (!std.mem.startsWith(u8, api_key, "sk_live_")) {
+              @compileError("API key must start with 'sk_live_'");
+          }
+      }
+      return url;
+  }
+
+  pub fn main() void {
+      const Order = StateMachine(OrderSpec);
+      const shipped = Order.start("ord_123")
+          .transition(.paid)
+          .transition(.shipped);
+
+      const endpoint = validatedEndpoint("https://hooks.ubuntuhive.tech", 8443, "sk_live_ubuntu_2026");
+
+      std.debug.print("[GOOD COMPTIME DSL] Shipped order: {s} | endpoint: {s}\n", .{ shipped.id, endpoint });
+  }
+#+end_src
+
+*** IMPOSSIBLE TO COMPILE — @compileError rejects shipped -> cancelled at compile time
+
+#+begin_src zig :tangle src/zig/05_comptime_dsl_good_fail.zig
+  // Stage 3 (IMPOSSIBLE TO COMPILE): Zig comptime DSL rejects illegal transitions
+  // AND broken graph definitions with custom `@compileError` diagnostics!
+
+  const std = @import("std");
+
+  const OrderSpec = struct {
+      pub const State = enum { draft, paid, shipped, cancelled };
+      pub const initial: State = .draft;
+      pub const terminal = [_]State{ .shipped, .cancelled };
+      pub const transitions = [_]struct { from: State, to: State }{
+          .{ .from = .draft, .to = .paid },
+          .{ .from = .draft, .to = .cancelled },
+          .{ .from = .paid, .to = .shipped },
+          .{ .from = .paid, .to = .cancelled },
+      };
+  };
+
+  fn StateMachine(comptime Spec: type) type {
+      comptime {
+          for (Spec.transitions) |edge| {
+              for (Spec.terminal) |term| {
+                  if (edge.from == term) {
+                      @compileError("Invalid DSL graph: terminal state '" ++ @tagName(term) ++ "' cannot have outgoing transitions!");
+                  }
+              }
+          }
+      }
+
+      return struct {
+          pub fn allow(comptime from: Spec.State, comptime to: Spec.State) bool {
+              inline for (Spec.transitions) |edge| {
+                  if (edge.from == from and edge.to == to) return true;
+              }
+              return false;
+          }
+
+          pub fn Handle(comptime state: Spec.State) type {
+              return struct {
+                  id: []const u8,
+
+                  pub fn transition(self: @This(), comptime next: Spec.State) Handle(next) {
+                      comptime {
+                          if (!allow(state, next)) {
+                              @compileError("Illegal transition rejected at comptime: " ++ @tagName(state) ++ " -> " ++ @tagName(next));
+                          }
+                      }
+                      return .{ .id = self.id };
+                  }
+              };
+          }
+
+          pub fn start(comptime raw_id: []const u8) Handle(Spec.initial) {
+              return .{ .id = raw_id };
+          }
+      };
+  }
+
+  pub fn main() void {
+      const Order = StateMachine(OrderSpec);
+      const shipped = Order.start("ord_123")
+          .transition(.paid)
+          .transition(.shipped);
+
+      // Compile Error: @compileError("Illegal transition rejected at comptime: shipped -> cancelled")
+      _ = shipped.transition(.cancelled);
+  }
+#+end_src
+
+
+* Stage 4 — Constraining AI Coding Agents (The Pit of Success)
+
+*The Scenario:*
+You hand a feature ticket to an AI coding agent — "wire up order cancellation on the webhook handler and spin up the service client." The agent moves at 10x speed and makes two classic mistakes: it cancels an order after shipping and forgets ~.apiKey()~ on the config builder.
+
+- *Against the BAD codebase:* Everything compiles cleanly. The agent marks the task "Done!" and opens a PR carrying silent production bugs.
+- *Against the GOOD + Compile-Time DSL codebase:* The compiler immediately rejects the generation with an exact, deterministic, machine-readable diagnostic:
+  - *TypeScript:* ~TS2684~ (~ConfigBuilder<true, false>~ is not assignable to ~ConfigBuilder<true, true>~) and ~TS2345~ (~"Cancelled"~ is not assignable to ~never~).
+  - *Mojo:* ~constraint failed: Cannot build Config: missing required 'api_key'~ and ~Endpoint URL must use https://~.
+  - *Rust:* ~E0599~ (method ~cancel~ not found in ~Order<Shipped>~ — found for ~Order<Draft>~, ~Order<Paid>~) and ~E0080~ (~const~ panic).
+  - *Zig:* ~@compileError("Illegal transition rejected at comptime: shipped -> cancelled")~.
+
+*The Takeaway:*
+Strict types, typestates, ~comptime~, and macros are no longer just safety nets for humans — they are the *tight compiler feedback loop* that guides both humans and AI coding agents straight into the *pit of success*.
+
+** Four-Language Comparison Cheat Sheet
+
+| Capability | TypeScript | Mojo | Rust | Zig |
+|---|---|---|---|---|
+| Nominal IDs | Branded types + template literals | Nominal structs + ~comptime assert~ | Newtype structs | Nominal structs + ~@compileError~ |
+| Sum Types | Discriminated unions + ~never~ | ~Variant[A, B]~ | ~enum~ with payloads | Tagged ~union(enum)~ |
+| Typestate | State classes / phantom markers | Move-only structs (~deinit self~, ~^~) | Consuming ~self~ + ~PhantomData~ | Distinct structs / ~comptime~ types |
+| Beyond Types | Type-level graph + template literals | ~comptime~ functions + ~comptime assert~ | ~macro_rules!~ DSL + ~const fn~ | Pure ~comptime~ DSL + ~@compileError~ |
+| Stale-state prevention | Not enforced (reference aliasing) | Enforced by ownership (~^~) | Enforced by borrow checker (~E0382~) | Value copy unless linear discipline |

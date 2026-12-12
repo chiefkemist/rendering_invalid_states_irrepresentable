@@ -1,0 +1,37 @@
+[workspace]
+name = "rendering_invalid_states_irrepresentable"
+channels = ["https://conda.modular.com/max/", "conda-forge"]
+platforms = ["osx-arm64"]
+
+[dependencies]
+mojo = "*"
+
+[tasks]
+# Stage 1A — Branded / Nominal IDs
+ids-bad = "mojo run src/mojo/01_ids_bad.mojo"
+ids-good = "mojo run src/mojo/01_ids_good.mojo"
+ids-fail = "mojo run src/mojo/01_ids_good_fail.mojo"
+
+# Stage 1B — Auth Session (Variant)
+auth-bad = "mojo run src/mojo/02_auth_bad.mojo"
+auth-good = "mojo run src/mojo/02_auth_good.mojo"
+auth-fail = "mojo run src/mojo/02_auth_good_fail.mojo"
+
+# Stage 2A — Order Lifecycle Typestate
+order-bad = "mojo run src/mojo/03_order_state_bad.mojo"
+order-good = "mojo run src/mojo/03_order_state_good.mojo"
+order-fail = "mojo run src/mojo/03_order_state_good_fail.mojo"
+
+# Stage 2B — Config Typestate Builder
+config-bad = "mojo run src/mojo/04_config_builder_bad.mojo"
+config-good = "mojo run src/mojo/04_config_builder_good.mojo"
+config-fail = "mojo run src/mojo/04_config_builder_good_fail.mojo"
+
+# Stage 3 — Comptime State Machine & Endpoint DSL
+dsl-bad = "mojo run src/mojo/05_comptime_dsl_bad.mojo"
+dsl-good = "mojo run src/mojo/05_comptime_dsl_good.mojo"
+dsl-fail = "mojo run src/mojo/05_comptime_dsl_good_fail.mojo"
+
+# Verification helpers
+verify-mojo = "./verify.sh mojo"
+verify-all = "./verify.sh all"
